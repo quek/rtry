@@ -5,7 +5,7 @@ T-Code を拡張した Try-Code の Windows IME。Rust + TSF (Text Services Fram
 ## ビルド・インストール
 
 ```
-cargo build --release -p rtry-tsf
+cargo build --release   # rtry_tsf.dll と rtry-config.exe の両方（-p rtry-tsf だけだと設定画面が入らない）
 uninstall.bat   # DLL 登録解除・削除（管理者権限）
 install.bat     # DLL・データを C:\Program Files\rtry\ にコピー＆登録（管理者権限）
 ```

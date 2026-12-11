@@ -300,7 +300,7 @@ pub fn launch_config() {
         .collect();
     let open_wide: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
 
-    unsafe {
+    let result = unsafe {
         ShellExecuteW(
             None,
             PCWSTR(open_wide.as_ptr()),
@@ -308,6 +308,11 @@ pub fn launch_config() {
             None,
             None,
             SW_SHOW,
-        );
+        )
+    };
+    // ShellExecuteW は失敗時に 32 以下の値を返す（2 = ERROR_FILE_NOT_FOUND 等）
+    let code = result.0 as isize;
+    if code <= 32 {
+        crate::debug_log!("launch_config: ShellExecuteW failed, code={code}, path={config_exe:?}");
     }
 }

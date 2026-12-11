@@ -14,9 +14,19 @@ set INSTALL_DLL=%INSTALL_DIR%\rtry_tsf.dll
 set TABLE_SRC=%~dp0data\try.tbl
 set DIC_SRC=%~dp0data\mazegaki.dic
 
+set BUILD_CONFIG=%~dp0target\release\rtry-config.exe
+
 if not exist "%BUILD_DLL%" (
     echo [ERROR] DLL not found: %BUILD_DLL%
-    echo Run: cargo build --release -p rtry-tsf
+    echo Run: cargo build --release
+    pause
+    exit /b 1
+)
+
+:: Without rtry-config.exe the settings menu silently does nothing.
+if not exist "%BUILD_CONFIG%" (
+    echo [ERROR] Config tool not found: %BUILD_CONFIG%
+    echo Run: cargo build --release
     pause
     exit /b 1
 )
@@ -64,11 +74,13 @@ if exist "%OLD_CONFIG%" (
 )
 
 :: Copy config tool
-set BUILD_CONFIG=%~dp0target\release\rtry-config.exe
-if exist "%BUILD_CONFIG%" (
-    copy /y "%BUILD_CONFIG%" "%INSTALL_DIR%\rtry-config.exe" >nul
-    echo [OK] rtry-config.exe copied to %INSTALL_DIR%\rtry-config.exe
+copy /y "%BUILD_CONFIG%" "%INSTALL_DIR%\rtry-config.exe" >nul
+if %errorlevel% neq 0 (
+    echo [ERROR] Failed to copy rtry-config.exe. Close the settings window and retry.
+    pause
+    exit /b 1
 )
+echo [OK] rtry-config.exe copied to %INSTALL_DIR%\rtry-config.exe
 
 regsvr32 /s "%INSTALL_DLL%"
 if %errorlevel% equ 0 (

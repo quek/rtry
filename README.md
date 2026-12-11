@@ -5,10 +5,10 @@ Try-Code (T-Code拡張3打鍵入力方式) の Windows IME。Rust + TSF (Text Se
 ## ビルド
 
 ```
-cargo build --release -p rtry-tsf
+cargo build --release
 ```
 
-ビルド成果物: `target\release\rtry_tsf.dll`
+ビルド成果物: `target\release\rtry_tsf.dll`（IME 本体）、`target\release\rtry-config.exe`（設定画面）
 
 ## インストール
 
@@ -29,7 +29,7 @@ cargo build --release -p rtry-tsf
 設定ファイルが不要な場合は手動で削除してください:
 
 ```cmd
-rmdir /s %APPDATA%\rtry
+rmdir /s %ProgramData%\rtry
 ```
 
 IMEの無効化:
@@ -75,3 +75,20 @@ T-Codeストロークで直接入力できない漢字を、読み（ひらが�
 
 - DLLの再ビルド前に `regsvr32 /u` で登録解除するか、IMEを使用中のアプリを閉じてください
 - 登録・解除は管理者権限が必要です
+
+## トラブルシューティング
+
+### Chrome / Edge でだけ IME がオンにならない（ESET）
+
+ESET の「すべてのブラウザーを保護」（セーフバンキングとブラウジング）が有効だと、ブラウザーに `rtry_tsf.dll` がロードされず、IME がオンになりません。ESET の許可リストに DLL を追加すると、保護を有効にしたまま使えます（ESET Smart Security Premium 20 で確認）。
+
+1. ESET のメイン画面で `F5` を押して詳細設定を開く
+2. 保護 → ブラウザーの保護 → ブラウザーの保護許可リスト → 編集
+3. 「追加」で `C:\Program Files\rtry\rtry_tsf.dll` を指定
+4. ブラウザーを再起動
+
+「すべてのブラウザーを保護」や「キーボード保護」をオフにする必要はありません。ブロックされたファイルは ESET の ログファイル → ブラウザーの保護 に記録され、そこから右クリックで許可リストに追加することもできます。
+
+### 設定画面が開かない
+
+`C:\Program Files\rtry\rtry-config.exe` があるか確認してください。無い場合は `cargo build --release`（`-p rtry-tsf` を付けない）でビルドし直し、`install.bat` を実行します。起動に失敗した場合は `%TEMP%\rtry_debug.log` に `launch_config: ShellExecuteW failed` が記録されます。

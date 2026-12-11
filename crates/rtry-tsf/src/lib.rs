@@ -74,7 +74,11 @@ pub extern "system" fn DllMain(
     match reason {
         DLL_PROCESS_ATTACH => {
             unsafe { DLL_INSTANCE = HMODULE(hinst.0); }
-            debug_log!("DllMain ATTACH, pid={}", std::process::id());
+            debug_log!(
+                "DllMain ATTACH, pid={}, exe={:?}",
+                std::process::id(),
+                std::env::current_exe().unwrap_or_default()
+            );
         }
         DLL_PROCESS_DETACH => {}
         _ => {}
