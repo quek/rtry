@@ -9,25 +9,21 @@ paths:
 - 一部のアプリ（Windows 11 メモ帳、cmd.exe 等）は `OnTestKeyDown` を呼ばず `OnKeyDown` を直接呼ぶ
 - キーフィルタリングは `OnTestKeyDown` と `OnKeyDown` の**両方**に必要
 - **両メソッドのキー処理ロジックは必ず同一にする**。片方だけ修正するともう片方の呼び出しパターンのアプリで壊れる
+- **判定は `Session::would_consume` に一本化してある**（`OnTestKeyDown` は複製したセッションで判定、`OnKeyDown` は `Session::handle_key` で処理）。キーごとの分岐を `key_handler.rs` に足さない。足すなら `rtry-core::session` に入れる
+- 未確定文字列（交ぜ書きの読み・候補）がある間は `OnTestKeyDown` は常に TRUE。`OnKeyDown` で確定などを済ませてから、消費しなかったキーは FALSE で渡す
+- `OnTestKeyDown` が FALSE を返すと `OnKeyDown` は呼ばれない。アプリに渡るキーの後始末（打鍵の途中の取り消し、BS の同期、ヘルプの消去）は `OnTestKeyDown` の中で `handle_key` を呼んで行う
 - `OnKeyDown` の戻り値 `FALSE` でキーはアプリにパススルー
+- `Session` のロックを持ったまま `RequestEditSession` を呼ばない（同期実行されることがあり、EditSession 内でロックを取るとデッドロックする）
 
 ## CUAS 環境（Emacs 等 IMM32 アプリ）
 
-CUAS 互換レイヤーのテキストストアは書き込み専用（`ShiftStart`/`GetText` が 0 を返す）。
+CUAS 互換レイヤーのテキストストアは書き込み専用（`ShiftStart`/`GetText` が 0 を返す）。cmd.exe も同じ。
 
-### SharedPostBuf
-- 確定テキストを最大 10 文字保持する内部バッファ（TSF 読み取り失敗時のフォールバック）
-- IME オン後に入力した文字のみ蓄積。既存テキストに対する操作は不可
-- BS パススルー時は `postbuf_remove_tail(1)` で同期する（OnTestKeyDown / OnKeyDown 両方）
-- cmd.exe も CUAS 環境（`GetText` が 0 を返す）であり PostBuf パスを使う
-
-### VKBackBasedDeleter（交ぜ書き確定フロー）
-- tsf-tutcode/Mozc 由来のパターン
-- N+1 個の VK_BACK を SendInput で送信
-- 最初の N 個: `remaining_bs` をデクリメントし FALSE を返してアプリに渡す（読みを削除）
-- 番兵（N+1 個目）: IME が消費して do_commit を実行
-- **`remaining_bs` のチェックは `OnTestKeyDown` と `OnKeyDown` の両方に必要**（cmd 等は OnKeyDown のみ呼ぶため）
-- **重要**: `RequestEditSession(TF_ES_ASYNCDONTCARE)` は同期実行される場合がある。SendInput 後に直接 do_commit を呼んではならない
+- 交ぜ書き変換は前置型（読みをコンポジションとして持つ）なので、カーソル前のテキストの読み取りも削除も要らない。以前の後置型で使っていた SharedPostBuf と VKBackBasedDeleter（SendInput で VK_BACK を送る方式）は廃止した
+- 文字ヘルプ（`55`）だけはカーソルの前の文字が要る。読み取れないときは `Session` が覚えている最近の確定文字列（最大 10 文字）の末尾を使う
+  - IME オン後に入力した文字のみ蓄積。既存テキストに対しては不可
+  - BS がアプリに渡るときは `Session` 側で 1 文字減らして同期する
+- `RequestEditSession(TF_ES_ASYNCDONTCARE)` は同期実行される場合がある
 
 ## IME オン/オフ
 - コンパートメント方式（`GUID_COMPARTMENT_KEYBOARD_OPENCLOSE`）は使わない
@@ -36,7 +32,8 @@ CUAS 互換レイヤーのテキストストアは書き込み専用（`ShiftSta
 - 言語バーボタンと `is_open` を共有（「漢」⇔「A」切り替え）
 
 ## カーソル位置
-- テキスト確定後は `Collapse(TF_ANCHOR_END)` + `SetSelection` でカーソルを末尾に移動
+- テキスト確定後・未確定文字列の更新後は `Collapse(TF_ANCHOR_END)` + `SetSelection` でカーソルを末尾に移動
+- アプリ側がコンポジションを終了したとき（`OnCompositionTerminated`）は、`ecWrite` で未確定文字列を消して `Session` をリセットする（CorvusSKK・tsf-tutcode と同じ）
 
 ## ファイルパスと権限
 - `C:\Program Files\rtry\`: 読み取り専用（管理者権限でのみ書き込み可）。DLL・try.tbl・mazegaki.dic の配置先

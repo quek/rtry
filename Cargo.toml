@@ -1,5 +1,7 @@
 [workspace]
-members = ["crates/rtry-core", "crates/rtry-tsf", "crates/rtry-config"]
+members = ["crates/rtry-core", "crates/rtry-tsf", "crates/rtry-config", "crates/rtry-fcitx5"]
+# rtry-fcitx5 は Linux 専用（Fcitx5 が必要）。`-p rtry-fcitx5` を付けたときだけビルドする
+default-members = ["crates/rtry-core", "crates/rtry-tsf", "crates/rtry-config"]
 resolver = "2"
 
 [workspace.package]

@@ -36,6 +36,7 @@ pub enum EngineOutput {
 }
 
 /// try-code 入力エンジン
+#[derive(Clone)]
 pub struct Engine {
     table: Arc<TryCodeTable>,
     state: EngineState,
@@ -50,8 +51,13 @@ impl Engine {
     }
 
     pub fn with_prefix_key(table: TryCodeTable, ext_prefix_key: char) -> Self {
+        Self::with_shared_table(Arc::new(table), ext_prefix_key)
+    }
+
+    /// 読み込み済みのテーブルを共有してエンジンを作る（入力コンテキストごとにエンジンを持つ場合）
+    pub fn with_shared_table(table: Arc<TryCodeTable>, ext_prefix_key: char) -> Self {
         Engine {
-            table: Arc::new(table),
+            table,
             state: EngineState::Idle,
             history: HistoryManager::default(),
             ext_prefix_key,
@@ -87,16 +93,9 @@ impl Engine {
         }
     }
 
-    /// キーを消費するかどうかの判定 (TSFのOnTestKeyDown用)
-    pub fn will_consume_key(&self, key: char) -> bool {
-        match &self.state {
-            EngineState::Idle => {
-                // プレフィックスキーまたは有効なキーなら消費
-                key == self.ext_prefix_key || self.table.key_to_index(key).is_some()
-            }
-            // 入力中は全キーを消費
-            _ => true,
-        }
+    /// 打鍵として扱うキー（配列のキーとプレフィックスキー）か判定
+    pub fn is_stroke_key(&self, key: char) -> bool {
+        key == self.ext_prefix_key || self.table.key_to_index(key).is_some()
     }
 
     /// ストロークがペンディング中か判定
@@ -199,10 +198,7 @@ impl Engine {
                     EngineOutput::Clear
                 }
             }
-            SpecialFunction::Cancel => {
-                self.state = EngineState::Idle;
-                EngineOutput::Clear
-            }
+            // それ以外（中止を含む）は、状態を持つ側（セッション・フロントエンド）が処理する
             _ => EngineOutput::SpecialAction(func),
         }
     }

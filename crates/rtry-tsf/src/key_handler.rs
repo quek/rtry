@@ -1,45 +1,34 @@
 //! ITfKeyEventSink 実装
 //!
-//! キーイベントをrtry-coreのEngineに渡し、結果に応じてEditSessionを起動する。
+//! キーイベントを rtry-core の Session に渡し、結果（確定文字列・未確定文字列・
+//! 候補一覧・ストロークヘルプ）を EditSession とウィンドウに反映する。
+//! 入力の状態と処理はすべて Session にあり、Fcitx5 版と共通。
+
+use std::sync::atomic::Ordering;
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::TextServices::*;
 
-use rtry_core::engine::EngineOutput;
-use rtry_core::table::SpecialFunction;
+use rtry_core::session::{Key, Session};
 
 use crate::edit_session;
 use crate::text_service::TryCodeTextService_Impl;
 
-/// Alt キーが押されているか判定
-fn is_alt_pressed() -> bool {
-    unsafe { GetKeyState(VK_MENU.0 as i32) < 0 }
-}
-
-/// Ctrl または Shift が押されているか判定
-fn has_modifier_key() -> bool {
-    unsafe {
-        GetKeyState(VK_CONTROL.0 as i32) < 0
-            || GetKeyState(VK_SHIFT.0 as i32) < 0
-            || GetKeyState(VK_MENU.0 as i32) < 0
-    }
-}
-
-/// Shift のみが押されているか判定（Ctrl/Alt なし）
-fn is_shift_only() -> bool {
-    unsafe {
-        GetKeyState(VK_SHIFT.0 as i32) < 0
-            && GetKeyState(VK_CONTROL.0 as i32) >= 0
-            && GetKeyState(VK_MENU.0 as i32) >= 0
-    }
+fn is_key_down(vk: VIRTUAL_KEY) -> bool {
+    unsafe { GetKeyState(vk.0 as i32) < 0 }
 }
 
 /// IMEオン/オフトグルキーか判定 (Alt+` または 半角/全角)
 fn is_toggle_key(wparam: WPARAM) -> bool {
     let vk = wparam.0 as u32;
-    (vk == VK_OEM_3.0 as u32 && is_alt_pressed()) || vk == VK_KANJI.0 as u32
+    (vk == VK_OEM_3.0 as u32 && is_key_down(VK_MENU)) || vk == VK_KANJI.0 as u32
+}
+
+/// 単体では入力にならないキーか判定（Shift/Ctrl/Alt/Win と CapsLock/NumLock/ScrollLock）
+fn is_modifier_vk(wparam: WPARAM) -> bool {
+    matches!(wparam.0 as u32, 0x10..=0x12 | 0x14 | 0x5B | 0x5C | 0x90 | 0x91 | 0xA0..=0xA5)
 }
 
 /// 仮想キーコード (WPARAM) を T-Code 40キー配列の文字に変換
@@ -72,21 +61,56 @@ fn vk_to_any_char(wparam: WPARAM) -> Option<char> {
     })
 }
 
-/// キーの押下・解放の INPUT ペアを生成する
-fn make_key_input_pair(vk: VIRTUAL_KEY) -> [INPUT; 2] {
-    let ki = |flags| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    [ki(Default::default()), ki(KEYEVENTF_KEYUP)]
+/// キーイベントを Session に渡すキーに変換する（修飾キー単体は渡さないこと）
+fn to_key(wparam: WPARAM, prefix_key: char) -> Key {
+    // Ctrl/Alt 付きは打鍵にしない（C-c, C-v 等）
+    if is_key_down(VK_CONTROL) || is_key_down(VK_MENU) {
+        return Key::Other;
+    }
+    let shift = is_key_down(VK_SHIFT);
+    match wparam.0 as u32 {
+        0x20 if shift => Key::ShiftSpace,
+        0x08 => Key::Backspace,
+        0x0D => Key::Enter,
+        0x1B => Key::Escape,
+        0x26 => Key::Up,
+        0x28 => Key::Down,
+        0x21 => Key::PageUp,
+        0x22 => Key::PageDown,
+        // Shift 付きは直接入力（大文字・記号）として扱うので打鍵にしない
+        _ if shift => Key::Other,
+        // T-Code 40キーまたはプレフィックスキー
+        _ => vk_to_char(wparam)
+            .or_else(|| vk_to_any_char(wparam).filter(|&c| c == prefix_key))
+            .map_or(Key::Other, Key::Char),
+    }
+}
+
+/// キー処理後の Session の状態（画面に反映する内容）
+#[derive(Default)]
+struct Update {
+    commit: String,
+    /// 未確定文字列（マークを含む）
+    preedit: String,
+    /// 候補一覧と選択位置
+    candidates: Option<(Vec<String>, usize)>,
+    help: Option<String>,
+    help_is_new: bool,
+    wants_char_help: bool,
+}
+
+impl Update {
+    fn take(session: &mut Session) -> Self {
+        let preedit = session.preedit();
+        Update {
+            preedit: format!("{}{}", preedit.mark, preedit.text),
+            candidates: session.candidates().map(|(list, selected)| (list.to_vec(), selected)),
+            help: session.help().map(str::to_string),
+            help_is_new: session.help_is_new(),
+            wants_char_help: session.wants_char_help(),
+            commit: session.take_commit(),
+        }
+    }
 }
 
 impl ITfKeyEventSink_Impl for TryCodeTextService_Impl {
@@ -94,6 +118,11 @@ impl ITfKeyEventSink_Impl for TryCodeTextService_Impl {
         Ok(())
     }
 
+    /// OnKeyDown を呼んでもらう必要があるかを返す。
+    ///
+    /// アプリは通常、ここが TRUE を返したときだけ OnKeyDown を呼ぶ（呼ばずに直接
+    /// OnKeyDown を呼ぶアプリもある）。判定は Session::would_consume が実際の処理と
+    /// 同じコードで行うので、OnKeyDown と食い違うことは無い。
     fn OnTestKeyDown(
         &self,
         _pic: Ref<'_, ITfContext>,
@@ -104,83 +133,27 @@ impl ITfKeyEventSink_Impl for TryCodeTextService_Impl {
         if is_toggle_key(wparam) {
             return Ok(TRUE);
         }
-
-        // IMEオフならパススルー
-        if !self.is_open.load(std::sync::atomic::Ordering::Relaxed) {
+        if !self.is_open.load(Ordering::Relaxed) || is_modifier_vk(wparam) {
             return Ok(FALSE);
         }
 
-        // 交ぜ書き変換中は Ctrl/Alt 付きのみパススルー（Shift-Space 等は消費）
-        if self.mazegaki_state.lock().unwrap().is_some() {
-            if has_modifier_key() && !is_shift_only() {
-                return Ok(FALSE);
-            }
+        let mut guard = self.session.lock().unwrap();
+        let Some(session) = guard.as_mut() else {
+            return Ok(FALSE);
+        };
+        let key = to_key(wparam, session.ext_prefix_key());
+        // 未確定文字列がある間は、消費しないキーでも確定などの処理が要るので OnKeyDown に回す
+        // （OnKeyDown が FALSE を返せば、キーはアプリに渡る）
+        if session.is_composing() || session.would_consume(key) {
             return Ok(TRUE);
         }
-
-        // 修飾キー（Ctrl/Shift/Alt）付きはパススルー（C-c, C-v 等）
-        if has_modifier_key() {
-            return Ok(FALSE);
-        }
-
-        // CUAS遅延置換中の VK_BACK 処理
-        if wparam.0 as u32 == VK_BACK.0 as u32 {
-            let mut pending = self.pending_replace.borrow_mut();
-            if let Some(ref mut p) = *pending {
-                if p.remaining_bs > 0 {
-                    // 読み削除用: アプリに渡す
-                    p.remaining_bs -= 1;
-                    return Ok(FALSE);
-                } else {
-                    // 番兵: IMEが消費して置換テキストを確定
-                    return Ok(TRUE);
-                }
-            }
-        }
-
-        let engine = self.engine.borrow();
-        let Some(ref engine) = *engine else {
-            return Ok(FALSE);
-        };
-
-        let prefix_key = engine.ext_prefix_key();
-
-        // ペンディング中の非マップキー処理
-        if engine.has_pending_stroke() {
-            let vk = wparam.0 as u32;
-            if vk == VK_BACK.0 as u32 {
-                // BS: 消費してペンディングを破棄
-                return Ok(TRUE);
-            }
-            // T-Code キーでもプレフィックスキーでもなければパススルー
-            if vk_to_char(wparam).is_none()
-                && vk_to_any_char(wparam) != Some(prefix_key)
-            {
-                // 非マップキー（矢印、Enter等）: パススルー（OnKeyDownでリセット）
-                return Ok(FALSE);
-            }
-        }
-
-        // BS（エンジンIdle時）: postbufから1文字削除してアプリにパススルー
-        if wparam.0 as u32 == VK_BACK.0 as u32 {
-            crate::text_service::postbuf_remove_tail(&self.postbuf, 1);
-            return Ok(FALSE);
-        }
-
-        // T-Code 40キーまたはプレフィックスキーに変換
-        let ch = vk_to_char(wparam).or_else(|| {
-            let c = vk_to_any_char(wparam)?;
-            (c == prefix_key).then_some(c)
-        });
-        let Some(ch) = ch else {
-            return Ok(FALSE);
-        };
-
-        if engine.will_consume_key(ch) {
-            Ok(TRUE)
-        } else {
-            Ok(FALSE)
-        }
+        // アプリに渡るキーは OnKeyDown が呼ばれないので、ここで Session に伝える
+        // （打鍵の途中の取り消し、文字ヘルプ用に覚えている確定文字列の BS での同期、ヘルプの消去）
+        session.handle_key(key);
+        let update = Update::take(session);
+        drop(guard);
+        self.apply_windows(&update);
+        Ok(FALSE)
     }
 
     fn OnTestKeyUp(
@@ -200,30 +173,12 @@ impl ITfKeyEventSink_Impl for TryCodeTextService_Impl {
     ) -> Result<BOOL> {
         // IMEオン/オフトグル
         if is_toggle_key(wparam) {
-            let was_open = self.is_open.load(std::sync::atomic::Ordering::Relaxed);
-            self.is_open.store(!was_open, std::sync::atomic::Ordering::Relaxed);
-            crate::debug_log!("IME toggled: {} -> {}", was_open, !was_open);
-            // 言語バーアイコンを更新
-            self.notify_langbar_update();
-            // オフにするときはエンジンとコンポジションをリセット
-            if was_open {
-                if let Some(ref mut engine) = *self.engine.borrow_mut() {
-                    engine.reset();
-                }
-                self.postbuf.lock().unwrap().clear();
-                crate::ime_indicator::dismiss();
-            } else {
-                crate::ime_indicator::show();
-                // EditSession 経由で GetTextExt → インジケーター表示
-                if let Some(context) = pic.clone() {
-                    let _ = self.do_show_indicator(&context);
-                }
-            }
+            self.toggle(pic.clone());
             return Ok(TRUE);
         }
-
-        // IMEオフならパススルー
-        if !self.is_open.load(std::sync::atomic::Ordering::Relaxed) {
+        // 注: 一部のアプリ（Windows 11 メモ帳等）は OnTestKeyDown を呼ばず
+        // OnKeyDown を直接呼ぶため、ここでも同じ判定が必要
+        if !self.is_open.load(Ordering::Relaxed) || is_modifier_vk(wparam) {
             return Ok(FALSE);
         }
 
@@ -231,123 +186,19 @@ impl ITfKeyEventSink_Impl for TryCodeTextService_Impl {
 
         let context = pic.clone().ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
 
-        // 交ぜ書き変換中のキー処理（Shift-Space 等のため修飾キーチェックより先）
-        if self.mazegaki_state.lock().unwrap().is_some() {
-            // Ctrl/Alt 付きはパススルー（C-c, C-v 等）
-            if has_modifier_key() && !is_shift_only() {
-                return Ok(FALSE);
-            }
-            return self.handle_mazegaki_key(&context, wparam);
-        }
-
-        // 修飾キー（Ctrl/Shift/Alt）付きはパススルー（C-c, C-v 等）
-        // 注: 一部のアプリ（Windows 11 メモ帳等）は OnTestKeyDown を呼ばず
-        // OnKeyDown を直接呼ぶため、ここでもチェックが必要
-        if has_modifier_key() {
-            return Ok(FALSE);
-        }
-
-        // CUAS遅延置換中の VK_BACK 処理
-        if wparam.0 as u32 == VK_BACK.0 as u32 {
-            let mut pending = self.pending_replace.borrow_mut();
-            if let Some(ref mut p) = *pending {
-                if p.remaining_bs > 0 {
-                    // 読み削除用: アプリに渡す
-                    p.remaining_bs -= 1;
-                    return Ok(FALSE);
-                } else {
-                    // 番兵: IMEが消費して置換テキストを確定
-                    let text = p.text.clone();
-                    drop(pending);
-                    self.pending_replace.borrow_mut().take();
-                    crate::debug_log!("PendingReplace: sentinel arrived, committing '{}'", text);
-                    self.do_commit(&context, &text)?;
-                    return Ok(TRUE);
-                }
-            }
-        }
-
-        let output = {
-            let mut engine_ref = self.engine.borrow_mut();
-            let Some(ref mut engine) = *engine_ref else {
+        // EditSession の中から Session を参照することがあるので、ロックは反映の前に手放す
+        let (consumed, update) = {
+            let mut guard = self.session.lock().unwrap();
+            let Some(session) = guard.as_mut() else {
                 return Ok(FALSE);
             };
-
-            let prefix_key = engine.ext_prefix_key();
-
-            // ペンディング中の非マップキー処理
-            if engine.has_pending_stroke() {
-                let vk = wparam.0 as u32;
-                if vk == VK_BACK.0 as u32 {
-                    // BS: ペンディングを破棄（消費）
-                    crate::debug_log!("OnKeyDown: BS cancels pending stroke");
-                    engine.reset();
-                    return Ok(TRUE);
-                }
-                // T-Code キーでもプレフィックスキーでもなければパススルー
-                if vk_to_char(wparam).is_none()
-                    && vk_to_any_char(wparam) != Some(prefix_key)
-                {
-                    // 非マップキー: リセットしてパススルー
-                    crate::debug_log!("OnKeyDown: non-mapped key resets pending stroke");
-                    engine.reset();
-                    return Ok(FALSE);
-                }
-            }
-
-            // BS: アプリにパススルーし、postbuf からも1文字削除
-            if wparam.0 as u32 == VK_BACK.0 as u32 {
-                crate::text_service::postbuf_remove_tail(&self.postbuf, 1);
-                return Ok(FALSE);
-            }
-
-            // T-Code 40キーまたはプレフィックスキーに変換
-            let ch = vk_to_char(wparam).or_else(|| {
-                let c = vk_to_any_char(wparam)?;
-                (c == prefix_key).then_some(c)
-            });
-            let Some(ch) = ch else {
-                return Ok(FALSE);
-            };
-
-            let output = engine.process_key(ch);
-            crate::debug_log!("OnKeyDown: ch='{}' output={:?}", ch, output);
-            output
+            let key = to_key(wparam, session.ext_prefix_key());
+            let consumed = session.handle_key(key);
+            crate::debug_log!("OnKeyDown: key={:?} consumed={}", key, consumed);
+            (consumed, Update::take(session))
         };
-
-        match output {
-            EngineOutput::Commit(text) => {
-                self.do_commit(&context, &text)?;
-                Ok(TRUE)
-            }
-            EngineOutput::Composing(text) => {
-                self.do_composing(&context, &text)?;
-                Ok(TRUE)
-            }
-            EngineOutput::Clear => {
-                self.do_end_composition(&context)?;
-                Ok(TRUE)
-            }
-            EngineOutput::Consumed => Ok(TRUE),
-            EngineOutput::PassThrough => Ok(FALSE),
-            EngineOutput::SpecialAction(func) => {
-                match func {
-                    SpecialFunction::CharHelp(true) => {
-                        self.do_char_help(&context)?;
-                    }
-                    SpecialFunction::CharHelp(false) => {
-                        crate::stroke_help::reshow_last_help();
-                    }
-                    SpecialFunction::MazegakiConvert => {
-                        self.do_mazegaki_start(&context)?;
-                    }
-                    _ => {
-                        crate::debug_log!("Unhandled special action: {:?}", func);
-                    }
-                }
-                Ok(TRUE)
-            }
-        }
+        self.apply(&context, &update)?;
+        Ok(consumed.into())
     }
 
     fn OnKeyUp(
@@ -369,6 +220,80 @@ impl ITfKeyEventSink_Impl for TryCodeTextService_Impl {
 }
 
 impl TryCodeTextService_Impl {
+    /// IME のオン/オフを切り替える
+    fn toggle(&self, context: Option<ITfContext>) {
+        let was_open = self.is_open.load(Ordering::Relaxed);
+        self.is_open.store(!was_open, Ordering::Relaxed);
+        crate::debug_log!("IME toggled: {} -> {}", was_open, !was_open);
+        // 言語バーアイコンを更新
+        self.notify_langbar_update();
+        if was_open {
+            // オフにするときは入力中の状態を破棄し、表示も消す
+            if let Some(session) = self.session.lock().unwrap().as_mut() {
+                session.reset();
+            }
+            match context {
+                Some(ref context) => {
+                    let _ = self.apply(context, &Update::default());
+                }
+                None => self.clear_windows(),
+            }
+            crate::ime_indicator::dismiss();
+        } else {
+            crate::ime_indicator::show();
+            // EditSession 経由で GetTextExt → インジケーター表示
+            if let Some(ref context) = context {
+                let _ = self.do_show_indicator(context);
+            }
+        }
+    }
+
+    /// Session の状態を画面に反映する
+    fn apply(&self, context: &ITfContext, update: &Update) -> Result<()> {
+        if !update.commit.is_empty() {
+            // 確定はコンポジションがあればそれを置き換えて終了する
+            self.do_commit(context, &update.commit)?;
+            self.shown_preedit.borrow_mut().clear();
+        }
+        let preedit_changed = update.preedit != *self.shown_preedit.borrow();
+        if preedit_changed {
+            if update.preedit.is_empty() {
+                self.do_end_composition(context)?;
+            } else {
+                self.do_composing(context, &update.preedit)?;
+            }
+            self.shown_preedit.borrow_mut().clone_from(&update.preedit);
+        }
+
+        // 候補ウィンドウとヘルプは、上の EditSession が更新したカーソル位置に出す
+        self.apply_windows(update);
+
+        if update.wants_char_help {
+            self.do_char_help(context)?;
+        }
+        Ok(())
+    }
+
+    /// 候補ウィンドウとストロークヘルプを Session の状態に合わせる
+    fn apply_windows(&self, update: &Update) {
+        let was_shown = self.candidates_shown.replace(update.candidates.is_some());
+        match (&update.candidates, was_shown) {
+            (Some((candidates, selected)), false) => {
+                crate::candidate_window::show_candidates(candidates, *selected);
+            }
+            (Some((_, selected)), true) => crate::candidate_window::update_selected(*selected),
+            (None, true) => crate::candidate_window::dismiss(),
+            (None, false) => {}
+        }
+        crate::stroke_help::update(update.help.as_deref(), update.help_is_new);
+    }
+
+    /// アプリ側でコンポジションが終了されたときなど、表示を Session のリセットに合わせる
+    pub(crate) fn clear_windows(&self) {
+        self.shown_preedit.borrow_mut().clear();
+        self.apply_windows(&Update::default());
+    }
+
     /// テキストを確定出力する
     fn do_commit(&self, context: &ITfContext, text: &str) -> Result<()> {
         let tid = *self.client_id.borrow();
@@ -380,7 +305,6 @@ impl TryCodeTextService_Impl {
             tid,
             self.composition.clone(),
             comp_sink,
-            self.postbuf.clone(),
         );
         let session: ITfEditSession = session.into();
         unsafe {
@@ -410,22 +334,10 @@ impl TryCodeTextService_Impl {
         Ok(())
     }
 
-    /// ストロークヘルプを表示する
+    /// カーソルの前の文字のストロークヘルプを表示する
     fn do_char_help(&self, context: &ITfContext) -> Result<()> {
         let tid = *self.client_id.borrow();
-        let table = {
-            let engine_ref = self.engine.borrow();
-            let Some(ref engine) = *engine_ref else {
-                return Ok(());
-            };
-            engine.table()
-        };
-
-        let session = edit_session::CharHelpEditSession::new(
-            context.clone(),
-            table,
-            self.postbuf.clone(),
-        );
+        let session = edit_session::CharHelpEditSession::new(context.clone(), self.session.clone());
         let session: ITfEditSession = session.into();
         unsafe {
             let hr = context.RequestEditSession(tid, &session, TF_ES_ASYNCDONTCARE | TF_ES_READ)?;
@@ -449,320 +361,6 @@ impl TryCodeTextService_Impl {
         Ok(())
     }
 
-    /// 交ぜ書き変換を開始する
-    fn do_mazegaki_start(&self, context: &ITfContext) -> Result<()> {
-        let dict = {
-            let dict_ref = self.mazegaki_dict.borrow();
-            let Some(ref dict) = *dict_ref else {
-                crate::debug_log!("Mazegaki: no dictionary loaded");
-                return Ok(());
-            };
-            dict.clone()
-        };
-
-        let tid = *self.client_id.borrow();
-        let this_unknown: IUnknown = self.to_interface();
-        let comp_sink: ITfCompositionSink = this_unknown.cast()?;
-
-        let session = edit_session::MazegakiStartEditSession::new(
-            context.clone(),
-            self.composition.clone(),
-            comp_sink,
-            dict,
-            self.mazegaki_state.clone(),
-            self.postbuf.clone(),
-        );
-        let session: ITfEditSession = session.into();
-        unsafe {
-            let hr = context.RequestEditSession(tid, &session, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE)?;
-            crate::debug_log!("MazegakiStart: RequestEditSession returned hr={:?}", hr);
-        }
-
-        // EditSession 完了後、候補ウィンドウを表示
-        let state = self.mazegaki_state.lock().unwrap();
-        if let Some(ref state) = *state {
-            crate::candidate_window::show_candidates(&state.candidates, state.selected);
-        }
-
-        Ok(())
-    }
-
-    /// 交ぜ書き変換中のキー処理
-    fn handle_mazegaki_key(&self, context: &ITfContext, wparam: WPARAM) -> Result<BOOL> {
-        let vk = wparam.0 as u32;
-
-        // 修飾キー単体（Shift/Ctrl/Alt）は無視
-        if matches!(vk, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5) {
-            return Ok(TRUE);
-        }
-
-        let page_size = crate::candidate_window::PAGE_SIZE;
-
-        match vk {
-            // Space: 次候補 / Shift-Space: 前候補
-            // Down: 次候補 / Up: 前候補
-            // PgDn: 次ページ / PgUp: 前ページ
-            0x20 | 0x26 | 0x28 | 0x22 | 0x21 => {
-                let (text, selected, is_postbuf) = {
-                    let mut guard = self.mazegaki_state.lock().unwrap();
-                    let Some(ref mut state) = *guard else {
-                        return Ok(TRUE);
-                    };
-                    let len = state.candidates.len();
-                    state.selected = match vk {
-                        // Space: Shift なら前候補、なしなら次候補
-                        0x20 => {
-                            if is_shift_only() {
-                                (state.selected + len - 1) % len
-                            } else {
-                                (state.selected + 1) % len
-                            }
-                        }
-                        // Down: 次候補
-                        0x28 => (state.selected + 1) % len,
-                        // Up: 前候補
-                        0x26 => (state.selected + len - 1) % len,
-                        // PgDn: 次ページ先頭
-                        0x22 => {
-                            let page = state.selected / page_size;
-                            let total_pages = (len + page_size - 1) / page_size;
-                            let next_page = if page + 1 < total_pages { page + 1 } else { 0 };
-                            (next_page * page_size).min(len - 1)
-                        }
-                        // PgUp: 前ページ先頭
-                        _ => {
-                            let page = state.selected / page_size;
-                            let total_pages = (len + page_size - 1) / page_size;
-                            let prev_page = if page > 0 { page - 1 } else { total_pages - 1 };
-                            (prev_page * page_size).min(len - 1)
-                        }
-                    };
-                    (
-                        state.candidates[state.selected].clone(),
-                        state.selected,
-                        state.postbuf_reading_len.is_some(),
-                    )
-                };
-                if !is_postbuf {
-                    self.do_mazegaki_update(context, &text)?;
-                }
-                crate::candidate_window::update_selected(selected);
-                Ok(TRUE)
-            }
-            // Enter: 確定
-            0x0D => {
-                self.do_mazegaki_commit(context)?;
-                Ok(TRUE)
-            }
-            // Escape: キャンセル
-            0x1B => {
-                self.do_mazegaki_cancel(context)?;
-                Ok(TRUE)
-            }
-            // Left: 読みを伸ばす / Right: 読みを縮める
-            0x25 | 0x27 => {
-                self.do_mazegaki_resize(context, vk == 0x25)?;
-                Ok(TRUE)
-            }
-            // 3段目キー(a-;): ページ内のショートカット選択で確定
-            _ if {
-                let labels = crate::candidate_window::current_labels();
-                vk_to_char(wparam).is_some_and(|ch| labels.contains(&ch))
-            } => {
-                let labels = crate::candidate_window::current_labels();
-                let ch = vk_to_char(wparam).unwrap();
-                let offset_in_page = labels.iter().position(|&l| l == ch).unwrap();
-                {
-                    let mut guard = self.mazegaki_state.lock().unwrap();
-                    if let Some(ref mut state) = *guard {
-                        let page_size = crate::candidate_window::PAGE_SIZE;
-                        let page_start = (state.selected / page_size) * page_size;
-                        let abs_index = page_start + offset_in_page;
-                        if abs_index < state.candidates.len() {
-                            state.selected = abs_index;
-                        }
-                    }
-                }
-                self.do_mazegaki_commit(context)?;
-                Ok(TRUE)
-            }
-            // その他: 現在の候補で確定して、そのキーを通常処理へ
-            _ => {
-                self.do_mazegaki_commit(context)?;
-                // 確定後に通常のキー処理を行う
-                Ok(FALSE)
-            }
-        }
-    }
-
-    /// 交ぜ書き変換の読み長さを変更（Left=伸ばし, Right=縮め）
-    fn do_mazegaki_resize(&self, context: &ITfContext, extend: bool) -> Result<()> {
-        let dict = {
-            let dict_ref = self.mazegaki_dict.borrow();
-            let Some(ref dict) = *dict_ref else { return Ok(()); };
-            dict.clone()
-        };
-
-        let (pre_text, current_len, original_reading, is_postbuf) = {
-            let guard = self.mazegaki_state.lock().unwrap();
-            let Some(ref state) = *guard else { return Ok(()); };
-            (
-                state.pre_text.clone(),
-                state.reading_len,
-                state.reading.clone(),
-                state.postbuf_reading_len.is_some(),
-            )
-        };
-
-        // CUAS環境ではリサイズ非対応
-        if is_postbuf { return Ok(()); }
-
-        let result = if extend {
-            dict.find_longer_match(&pre_text, current_len)
-        } else {
-            dict.find_shorter_match(&pre_text, current_len)
-        };
-
-        let Some((new_reading_len, new_candidates)) = result else {
-            crate::debug_log!("MazegakiResize: no {} match from {} chars",
-                if extend { "longer" } else { "shorter" }, current_len);
-            return Ok(());
-        };
-
-        // MazegakiState を更新
-        let text_chars: Vec<char> = pre_text.chars().collect();
-        let reading_start = text_chars.len() - new_reading_len;
-        let new_reading: String = text_chars[reading_start..].iter().collect();
-        {
-            let mut guard = self.mazegaki_state.lock().unwrap();
-            if let Some(ref mut state) = *guard {
-                state.reading = new_reading;
-                state.reading_len = new_reading_len;
-                state.candidates = new_candidates.clone();
-                state.selected = 0;
-            }
-        }
-
-        // EditSession でコンポジション範囲を変更
-        let tid = *self.client_id.borrow();
-        let this_unknown: IUnknown = self.to_interface();
-        let comp_sink: ITfCompositionSink = this_unknown.cast()?;
-        let session = edit_session::MazegakiResizeEditSession::new(
-            context.clone(),
-            self.composition.clone(),
-            comp_sink,
-            original_reading,
-            new_reading_len,
-            new_candidates[0].clone(),
-        );
-        let session: ITfEditSession = session.into();
-        unsafe {
-            let _ = context.RequestEditSession(tid, &session, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE)?;
-        }
-
-        // 候補ウィンドウ更新
-        let state = self.mazegaki_state.lock().unwrap();
-        if let Some(ref state) = *state {
-            crate::candidate_window::show_candidates(&state.candidates, state.selected);
-        }
-
-        Ok(())
-    }
-
-    /// 交ぜ書き候補のテキストを更新
-    fn do_mazegaki_update(&self, context: &ITfContext, text: &str) -> Result<()> {
-        let tid = *self.client_id.borrow();
-        let session = edit_session::MazegakiUpdateEditSession::new(
-            context.clone(),
-            text.to_string(),
-            self.composition.clone(),
-        );
-        let session: ITfEditSession = session.into();
-        unsafe {
-            let _ = context.RequestEditSession(tid, &session, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE)?;
-        }
-        Ok(())
-    }
-
-    /// 交ぜ書き変換を確定
-    fn do_mazegaki_commit(&self, context: &ITfContext) -> Result<()> {
-        let state = self.mazegaki_state.lock().unwrap().take();
-        crate::candidate_window::dismiss();
-
-        if let Some(state) = state {
-            let text = state.candidates[state.selected].clone();
-            if let Some(reading_len) = state.postbuf_reading_len {
-                // CUAS環境: VKBackBasedDeleter パターン（tsf-tutcode/Mozc 由来）
-                // N+1 個の VK_BACK を SendInput で送信:
-                //   最初の N 個 → OnTestKeyDown で FALSE を返しアプリに渡す（読み削除）
-                //   最後の 1 個（番兵） → OnTestKeyDown で TRUE → OnKeyDown で do_commit
-                // TSFコールバックは同一スレッドで直列処理されるため順序保証される
-                crate::text_service::postbuf_remove_tail(&self.postbuf, reading_len);
-                *self.pending_replace.borrow_mut() = Some(
-                    crate::text_service::PendingReplace {
-                        remaining_bs: reading_len,
-                        text: text.clone(),
-                    },
-                );
-                self.send_backspaces(reading_len + 1); // +1 = 番兵
-                crate::debug_log!(
-                    "MazegakiCommit(postbuf): queued {} BS + sentinel for '{}'",
-                    reading_len, text
-                );
-            } else {
-                self.do_commit(context, &text)?;
-            }
-            self.show_mazegaki_stroke_help(&text);
-        }
-        Ok(())
-    }
-
-    /// SendInput で VK_BACK を送信する
-    fn send_backspaces(&self, count: usize) {
-        let inputs: Vec<INPUT> = (0..count)
-            .flat_map(|_| make_key_input_pair(VK_BACK))
-            .collect();
-        unsafe {
-            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        }
-    }
-
-    /// 交ぜ書き確定後にストロークヘルプを表示
-    fn show_mazegaki_stroke_help(&self, text: &str) {
-        use std::fmt::Write;
-
-        let table = {
-            let engine_ref = self.engine.borrow();
-            let Some(ref engine) = *engine_ref else {
-                return;
-            };
-            engine.table()
-        };
-
-        let mut buf = String::new();
-        for ch in text.chars() {
-            if !buf.is_empty() {
-                buf.push_str("  ");
-            }
-            let s = ch.to_string();
-            let strokes = table.reverse_lookup(&s);
-            if strokes.is_empty() {
-                let _ = write!(buf, "{}:?", ch);
-            } else {
-                let _ = write!(buf, "{}:", ch);
-                for (i, s) in strokes.iter().enumerate() {
-                    if i > 0 {
-                        buf.push('/');
-                    }
-                    buf.push_str(&s.to_display_string(table.key_layout_40()));
-                }
-            }
-        }
-        if !buf.is_empty() {
-            crate::stroke_help::show_stroke_help(&buf);
-        }
-    }
-
     /// IMEインジケーターを表示する（EditSession 経由で位置取得）
     fn do_show_indicator(&self, context: &ITfContext) -> Result<()> {
         let tid = *self.client_id.borrow();
@@ -770,23 +368,6 @@ impl TryCodeTextService_Impl {
         let session: ITfEditSession = session.into();
         unsafe {
             let _ = context.RequestEditSession(tid, &session, TF_ES_ASYNCDONTCARE | TF_ES_READ)?;
-        }
-        Ok(())
-    }
-
-    /// 交ぜ書き変換をキャンセル（元の読みに戻す）
-    fn do_mazegaki_cancel(&self, context: &ITfContext) -> Result<()> {
-        let state = self.mazegaki_state.lock().unwrap().take();
-        crate::candidate_window::dismiss();
-
-        if let Some(state) = state {
-            if state.postbuf_reading_len.is_some() {
-                // CUAS環境: コンポジションを作っていないので何もしない
-                crate::debug_log!("MazegakiCancel(postbuf): cancelled, reading unchanged");
-            } else {
-                // 通常環境: 元の読みで確定（元に戻す）
-                self.do_commit(context, &state.reading)?;
-            }
         }
         Ok(())
     }

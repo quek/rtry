@@ -1,8 +1,8 @@
-# rtry - Try-Code Windows IME
+# rtry - Try-Code IME (Windows / Linux)
 
-T-Code を拡張した Try-Code の Windows IME。Rust + TSF (Text Services Framework) で実装。
+T-Code を拡張した Try-Code の IME。Rust で実装。Windows 版は TSF (Text Services Framework)、Linux 版は Fcitx5。
 
-## ビルド・インストール
+## ビルド・インストール (Windows)
 
 ```
 cargo build --release   # rtry_tsf.dll と rtry-config.exe の両方（-p rtry-tsf だけだと設定画面が入らない）
@@ -57,18 +57,48 @@ install.bat     # DLL・データを C:\Program Files\rtry\ にコピー＆登�
 - `TF_ANCHOR_END` が正しい定数名（`TfAnchor_TF_ANCHOR_END` ではない）
 - VARIANT の読み書きは信頼性が低い。内部フラグ（`RefCell<bool>`）の方が確実
 
-## 交ぜ書き変換
-- `data/mazegaki.dic`: tc2辞書 + SKK-JISYO.L をマージした辞書（184,013件）
-- `scripts/merge_mazegaki.py`: 再マージ用スクリプト
-- 活用語対応: `―`マーカー付きエントリ（例: `あきらめ― /諦め/`）に対応
-  - 末尾1〜4文字のひらがなを活用語尾として切り離し、語幹+―で辞書検索
-  - 活用語が完全一致に勝つには、語幹文字数 >= 完全一致の文字数が必要
-- 読み長さ変更: 候補表示中にカーソル左右で変換対象文字数を変更可能
-  - ←: 読みを伸ばす（次に長いマッチ）/ →: 読みを縮める（次に短いマッチ）
-  - `MazegakiResizeEditSession` でコンポジション終了→再開を1 EditSessionで実行
+## Fcitx5 版 (Linux)
+
+`crates/rtry-fcitx5`。Fcitx5 のアドオンは C++ のクラス継承が必須なので、C++ は薄い層 (`src/addon.cpp`) だけにして、ロジックは Rust に置く。
+
+```
+nix develop -c cargo test -p rtry-core -p rtry-fcitx5   # 単体テスト（cargo は PATH に無いので nix develop 経由）
+nix build                                               # ビルド + 実際の Fcitx5 にロードする結合テスト
+```
+
+- 構成: `rtry-core::session::Session`（状態管理。Windows 版と共通）← `src/lib.rs`（C API、キーの変換）← `src/rtry.h` ← `src/addon.cpp`（Fcitx5 への反映だけ）
+- 結合テスト: `tests/addon_test.cpp` を `tests/run.sh <インストール先>` で実行する。Fcitx5 付属のテスト用フロントエンドを使うので画面は不要
+- ワークスペースの `default-members` から外してある。Linux では必ず `-p rtry-fcitx5`（または `-p rtry-core`）を付ける。`rtry-tsf` / `rtry-config` は Linux ではビルドできない（型検査は Windows ターゲットを指定すればできる。下の「Windows 版 (TSF) の反映」を参照）
+- flake は git が追跡しているファイルしか見ない。新しいファイルは `git add` してから `nix build` する
+- **C++ のシンボルは cdylib から公開されない**: Fcitx5 が探す `fcitx_addon_factory_instance_rtry` は Rust 側で定義して C++ の関数に転送する
+- **リンク順**: `build.rs` は C++ をコンパイルした後に Fcitx5 のライブラリを指定する（逆だと `--as-needed` で依存が落ちる）
+- データ (`try.tbl`, `mazegaki.dic`, 任意で `config.json`) は Fcitx5 の `StandardPaths` の `PkgData` (`share/fcitx5/rtry/`) から読む。アドオン定義と同じ探索経路なので、`ignoreUserConfig` でも見つかる
+- Fcitx5 の API はインストール済みのヘッダ（`pkg-config --cflags Fcitx5Core` の場所）と、`nix build nixpkgs#fcitx5.src` で取れるソースで確認する
+- オン/オフの切り替えと候補ウィンドウは Fcitx5 の機能を使う（アドオン側で持たない）
+
+## 入力の状態管理（Windows 版・Fcitx5 版で共通）
+
+`rtry-core::session::Session` が打鍵・交ぜ書き変換・ストロークヘルプの状態を持つ。フロントエンドはキーを `session::Key` に変換して `handle_key` に渡し、結果（確定文字列・未確定文字列・候補一覧・ヘルプ）を画面に反映するだけにする。**操作感を変える修正は Session に入れる**（片方のフロントエンドだけに入れない）。
+
+- 打鍵になるのは配列の 40 キー・プレフィックスキー・Space だけ。それ以外の文字キーは Enter や矢印と同じ扱い（打鍵の途中なら取り消し、読みの入力中なら読みを確定して、アプリに渡す）。`Session::dispatch_key` の 1 か所で振り分けているので、フロントエンドのキー変換の違いに左右されない
+
+### 前置型交ぜ書き変換
+- `fj` → 読み（未確定文字列 `△よみ`）→ スペースの入力（`Space Space`）で変換。tc2 と漢直Win の前置型に合わせている
+- 読みは全長固定で `MazegakiDictionary::find_whole_match` を使う（末尾だけの一致や読み長さ変更は無い）
+- 活用語対応: `―`マーカー付きエントリ（例: `あきらめ― /諦め/`）。末尾1〜4文字のひらがなを活用語尾として切り離し、語幹+―で辞書検索
+- `data/mazegaki.dic`: tc2辞書 + SKK-JISYO.L をマージした辞書（184,013件）。`scripts/merge_mazegaki.py` で再マージ
+- `try.tbl` の実際の定義は `66` = 中止 (`@!`)、`99` = ヒストリ入力 (`@q`)。ファイル先頭のコメントは逆になっている
+
+### Windows 版 (TSF) の反映
+- `key_handler.rs`: `OnTestKeyDown` は `Session::would_consume`（複製したセッションで実際に処理する）で判定するので、`OnKeyDown` と食い違わない
+- 未確定文字列がある間は `OnTestKeyDown` は常に TRUE を返し、`OnKeyDown` で処理してから消費しなかったキーは FALSE で渡す
+- アプリに渡るキー（`OnTestKeyDown` が FALSE）は `OnKeyDown` が呼ばれないので、`OnTestKeyDown` の中で Session に伝える
+- `Session` のロックを持ったまま `RequestEditSession` を呼ばない（同期実行されることがあり、EditSession 内のロックとデッドロックする）
+- アプリ側がコンポジションを終了したとき（`OnCompositionTerminated`）は読み・候補を破棄し、`ecWrite` で未確定文字列を消す（CorvusSKK・tsf-tutcode と同じ）
+- Windows ターゲットの型検査は Linux でもできる: rustup で `x86_64-pc-windows-msvc` ターゲットを入れて `cargo check -p rtry-tsf -p rtry-config --target x86_64-pc-windows-msvc`（リンクはできないので `check` まで）
 
 ## 未実装機能
-- 後置型交ぜ書き変換（18-98）
+- 後置型交ぜ書き変換（18-98）。以前の Windows 版の `fj` 後置型は前置型に置き換えた
 - 部首合成（`@b`）
 - ヒストリ入力（`@q`）
 - インストーラ

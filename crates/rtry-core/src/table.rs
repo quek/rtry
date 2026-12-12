@@ -192,6 +192,32 @@ impl TryCodeTable {
         self.reverse_map.get(ch).map_or(&[], |v| v.as_slice())
     }
 
+    /// 文字列の各文字のストローク（打ち方）を 1 行にまとめる
+    ///
+    /// 例: `記:y → i  者:i → r`。打ち方が複数あれば `/` で区切り、無ければ `?` とする。
+    pub fn stroke_help(&self, text: &str) -> String {
+        let mut help = String::new();
+        let mut buf = [0u8; 4];
+        for ch in text.chars().filter(|c| !c.is_whitespace()) {
+            if !help.is_empty() {
+                help.push_str("  ");
+            }
+            help.push(ch);
+            help.push(':');
+            let strokes = self.reverse_lookup(ch.encode_utf8(&mut buf));
+            if strokes.is_empty() {
+                help.push('?');
+            }
+            for (i, stroke) in strokes.iter().enumerate() {
+                if i > 0 {
+                    help.push('/');
+                }
+                help.push_str(&stroke.to_display_string(&self.keys));
+            }
+        }
+        help
+    }
+
     /// カスタムキーレイアウトを設定（key_index を再構築）
     pub fn set_key_layout(&mut self, layout: [char; 40]) {
         self.keys = layout;
@@ -559,5 +585,14 @@ mod tests {
         // 存在しない文字
         let strokes = table.reverse_lookup("㍻");
         assert!(strokes.is_empty());
+    }
+
+    #[test]
+    fn test_stroke_help() {
+        let table = load_table();
+        assert_eq!(table.stroke_help("ヲ"), "ヲ:1 → q");
+        // 複数文字は空白 2 つで区切り、打ち方の無い文字は ? にする。空白は飛ばす
+        assert_eq!(table.stroke_help("ヲ ㍻"), "ヲ:1 → q  ㍻:?");
+        assert_eq!(table.stroke_help(""), "");
     }
 }

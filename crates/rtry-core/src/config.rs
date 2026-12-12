@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use crate::table::QWERTY_KEYS;
 
 /// アプリケーション設定
+///
+/// 設定ファイルに無い項目は既定値になる（手書きの設定ファイルは変えたい項目だけ書けばよい）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     /// テーブルファイルのパス
     pub table_path: PathBuf,
@@ -17,22 +20,12 @@ pub struct Config {
     /// 句読点スタイル (true: 、。 false: ，．)
     pub use_japanese_punctuation: bool,
     /// IME ONインジケーターを表示するか
-    #[serde(default = "default_true")]
     pub show_ime_indicator: bool,
     /// 3ストローク入力のプレフィックスキー（デフォルト: Space）
-    #[serde(default = "default_space")]
     pub ext_prefix_key: char,
     /// カスタム40キーレイアウト（None の場合は QWERTY_KEYS を使用）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub key_layout_40: Option<Vec<char>>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_space() -> char {
-    ' '
 }
 
 impl Default for Config {
@@ -52,12 +45,20 @@ impl Default for Config {
 impl Config {
     /// 設定ディレクトリのパスを取得
     ///
-    /// `%ProgramData%\rtry` を返す。Microsoft 公式仕様で MSIX/UWP のファイル仮想化対象外なので、
+    /// Windows では `%ProgramData%\rtry` を返す。Microsoft 公式仕様で MSIX/UWP のファイル仮想化対象外なので、
     /// AppContainer (Claude Desktop App 等) 含む全プロセスから同一実体として見える。
+    ///
+    /// Windows 以外には固定の設定ディレクトリが無いので `None` を返す。
+    /// 設定ファイルの場所はフロントエンドが決めて [`Config::load_from`] で読む
+    /// （Fcitx5 版は Fcitx5 のデータディレクトリ `share/fcitx5/rtry` から読む）。
     pub fn config_dir() -> Option<PathBuf> {
-        std::env::var("PROGRAMDATA")
-            .ok()
-            .map(|p| PathBuf::from(p).join("rtry"))
+        if cfg!(windows) {
+            std::env::var("PROGRAMDATA")
+                .ok()
+                .map(|p| PathBuf::from(p).join("rtry"))
+        } else {
+            None
+        }
     }
 
     /// 設定ファイルのパスを取得
@@ -108,5 +109,22 @@ impl Config {
             }
         }
         QWERTY_KEYS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_fields_take_defaults() {
+        let config: Config = serde_json::from_str(r#"{"ext_prefix_key": "-"}"#).unwrap();
+        assert_eq!(config.ext_prefix_key, '-');
+        assert_eq!(config.history_max_size, Config::default().history_max_size);
+        assert!(config.show_ime_indicator);
+        assert_eq!(config.key_layout_40, None);
+
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.ext_prefix_key, ' ');
     }
 }

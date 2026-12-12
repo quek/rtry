@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 
 /// ヒストリ入力マネージャ
+#[derive(Clone)]
 pub struct HistoryManager {
     /// 入力履歴 (最新が先頭)
     history: VecDeque<String>,

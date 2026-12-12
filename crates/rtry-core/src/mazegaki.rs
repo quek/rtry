@@ -91,6 +91,15 @@ impl MazegakiDictionary {
         self.find_match_impl(text, 1, usize::MAX, true)
     }
 
+    /// 読み全体に一致する候補を探す（前置型用。活用語対応）
+    ///
+    /// 前置型では読みの範囲が決まっているので、末尾の一部だけの一致は返さない。
+    pub fn find_whole_match(&self, reading: &str) -> Option<Vec<String>> {
+        let len = reading.chars().count();
+        self.find_match_impl(reading, len, len, true)
+            .map(|(_, candidates)| candidates)
+    }
+
     /// current_len より短いマッチを探す（最長優先、候補が見つかるまで縮める）
     pub fn find_shorter_match(&self, text: &str, current_len: usize) -> Option<(usize, Vec<String>)> {
         if current_len <= 1 { return None; }

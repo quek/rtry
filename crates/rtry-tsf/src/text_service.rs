@@ -1,6 +1,6 @@
 //! ITfTextInputProcessor 実装
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -8,89 +8,32 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::TextServices::*;
 
-use rtry_core::engine::Engine;
+use rtry_core::session::Session;
 use rtry_core::mazegaki::MazegakiDictionary;
 use rtry_core::table::TryCodeTable;
 
 use crate::composition::SharedComposition;
 use crate::language_bar;
 
-/// 交ぜ書き変換の進行状態
-pub(crate) struct MazegakiState {
-    pub candidates: Vec<String>,
-    pub selected: usize,
-    pub reading: String,
-    /// カーソル前のテキスト（縮め/伸ばし再検索用）
-    pub pre_text: String,
-    /// 現在の読み文字数
-    pub reading_len: usize,
-    /// CUAS環境でpostbufから読みを取得した場合の読み文字数（バックスペースで削除する）
-    pub postbuf_reading_len: Option<usize>,
-}
-
-/// 交ぜ書き変換状態の共有スロット（EditSession から設定される）
-pub(crate) type SharedMazegakiState = Arc<Mutex<Option<MazegakiState>>>;
-
-/// CUAS環境向けの遅延置換状態（VKBackBasedDeleter パターン）
+/// 入力セッションの共有スロット（EditSession からも参照する）。
 ///
-/// SendInput で N+1 個の VK_BACK を送信し、最初の N 個はアプリに渡して
-/// 読みを削除、最後の番兵をIMEが消費して置換テキストを確定する。
-/// TSFコールバックは同一スレッドで直列処理されるため順序が保証される。
-pub(crate) struct PendingReplace {
-    /// アプリに渡す残りの VK_BACK 数
-    pub remaining_bs: usize,
-    /// 番兵到達時に確定するテキスト
-    pub text: String,
-}
-
-/// 確定済みテキストの内部バッファ（CUAS環境フォールバック用）
-pub(crate) type SharedPostBuf = Arc<Mutex<String>>;
-
-const MAX_POSTBUF_CHARS: usize = 10;
-
-/// postbuf にテキストを追記し、最大文字数に制限する
-pub(crate) fn postbuf_append(postbuf: &SharedPostBuf, text: &str) {
-    let mut buf = postbuf.lock().unwrap();
-    buf.push_str(text);
-    truncate_front(&mut buf, MAX_POSTBUF_CHARS);
-}
-
-/// postbuf の末尾から指定文字数を削除する
-pub(crate) fn postbuf_remove_tail(postbuf: &SharedPostBuf, char_count: usize) {
-    let mut buf = postbuf.lock().unwrap();
-    let total = buf.chars().count();
-    if char_count >= total {
-        buf.clear();
-    } else {
-        let keep = total - char_count;
-        let byte_offset = buf.char_indices().nth(keep).map_or(buf.len(), |(i, _)| i);
-        buf.truncate(byte_offset);
-    }
-}
-
-/// 文字列の先頭を切り詰めて最大 max_chars 文字にする
-fn truncate_front(s: &mut String, max_chars: usize) {
-    let char_count = s.chars().count();
-    if char_count > max_chars {
-        let drop_count = char_count - max_chars;
-        let byte_offset = s.char_indices().nth(drop_count).map_or(s.len(), |(i, _)| i);
-        s.drain(..byte_offset);
-    }
-}
+/// ロックしたまま RequestEditSession を呼ばないこと（EditSession は同期実行されることがあり、
+/// その中でロックを取るとデッドロックする）。
+pub(crate) type SharedSession = Arc<Mutex<Option<Session>>>;
 
 #[implement(ITfTextInputProcessor, ITfKeyEventSink, ITfCompositionSink)]
 pub struct TryCodeTextService {
     pub(crate) thread_mgr: RefCell<Option<ITfThreadMgr>>,
     pub(crate) client_id: RefCell<u32>,
-    pub(crate) engine: RefCell<Option<Engine>>,
+    pub(crate) session: SharedSession,
     pub(crate) composition: SharedComposition,
     pub(crate) is_open: Arc<AtomicBool>,
     langbar_button: RefCell<Option<ITfLangBarItemButton>>,
     langbar_inputmode: RefCell<Option<ITfLangBarItemButton>>,
-    pub(crate) mazegaki_state: SharedMazegakiState,
-    pub(crate) mazegaki_dict: RefCell<Option<Arc<MazegakiDictionary>>>,
-    pub(crate) postbuf: SharedPostBuf,
-    pub(crate) pending_replace: RefCell<Option<PendingReplace>>,
+    /// 画面に出している未確定文字列（変化したときだけ EditSession を起動するため）
+    pub(crate) shown_preedit: RefCell<String>,
+    /// 候補ウィンドウを表示中か
+    pub(crate) candidates_shown: Cell<bool>,
 }
 
 impl TryCodeTextService {
@@ -99,15 +42,13 @@ impl TryCodeTextService {
         TryCodeTextService {
             thread_mgr: RefCell::new(None),
             client_id: RefCell::new(0),
-            engine: RefCell::new(None),
+            session: Arc::new(Mutex::new(None)),
             composition: SharedComposition::new(),
             is_open: Arc::new(AtomicBool::new(false)),
             langbar_button: RefCell::new(None),
             langbar_inputmode: RefCell::new(None),
-            mazegaki_state: Arc::new(Mutex::new(None)),
-            mazegaki_dict: RefCell::new(None),
-            postbuf: Arc::new(Mutex::new(String::new())),
-            pending_replace: RefCell::new(None),
+            shown_preedit: RefCell::new(String::new()),
+            candidates_shown: Cell::new(false),
         }
     }
 
@@ -143,8 +84,8 @@ impl TryCodeTextService {
         std::path::PathBuf::from(dll_path).parent().map(|p| p.to_path_buf())
     }
 
-    /// テーブルファイルを探してエンジンを初期化
-    fn init_engine(&self, config: &rtry_core::config::Config) {
+    /// テーブルファイルと交ぜ書き辞書を探して入力セッションを初期化
+    fn init_session(&self, config: &rtry_core::config::Config) {
         let paths = [
             Self::dll_dir_table_path(),
             Self::programdata_table_path(),
@@ -160,7 +101,11 @@ impl TryCodeTextService {
                         crate::debug_log!("key_layout: {:?}", key_layout);
                         table.set_key_layout(key_layout);
                         crate::candidate_window::set_labels(&key_layout);
-                        *self.engine.borrow_mut() = Some(Engine::with_prefix_key(table, config.ext_prefix_key));
+                        *self.session.lock().unwrap() = Some(Session::new(
+                            Arc::new(table),
+                            Self::load_mazegaki_dict(),
+                            config.ext_prefix_key,
+                        ));
                         return;
                     }
                     Err(e) => {
@@ -170,7 +115,7 @@ impl TryCodeTextService {
             }
         }
 
-        crate::debug_log!("No try-code table file found, engine not initialized");
+        crate::debug_log!("No try-code table file found, session not initialized");
     }
 
     fn dll_dir_table_path() -> Option<std::path::PathBuf> {
@@ -195,8 +140,8 @@ impl TryCodeTextService {
         crate::debug_log!("Config: show_ime_indicator={}", config.show_ime_indicator);
     }
 
-    /// 交ぜ書き辞書を初期化
-    fn init_mazegaki_dict(&self) {
+    /// 交ぜ書き辞書を読み込む（無ければ交ぜ書き変換は無効）
+    fn load_mazegaki_dict() -> Option<Arc<MazegakiDictionary>> {
         let paths = [
             Self::dll_dir_mazegaki_path(),
             Self::programdata_mazegaki_path(),
@@ -204,16 +149,17 @@ impl TryCodeTextService {
 
         let Some(path) = paths.into_iter().flatten().find(|p| p.exists()) else {
             crate::debug_log!("Mazegaki dictionary not found");
-            return;
+            return None;
         };
 
         match MazegakiDictionary::load(&path) {
             Ok(dict) => {
                 crate::debug_log!("Loaded mazegaki dictionary: {} entries", dict.len());
-                *self.mazegaki_dict.borrow_mut() = Some(Arc::new(dict));
+                Some(Arc::new(dict))
             }
             Err(e) => {
                 crate::debug_log!("Failed to load mazegaki dictionary: {}", e);
+                None
             }
         }
     }
@@ -265,8 +211,7 @@ impl ITfTextInputProcessor_Impl for TryCodeTextService_Impl {
 
         crate::debug_log!("Activate called, tid={}", tid);
         let config = TryCodeTextService::load_config();
-        self.init_engine(&config);
-        self.init_mazegaki_dict();
+        self.init_session(&config);
         self.apply_config(&config);
 
         // キーイベントシンクの登録
@@ -306,8 +251,8 @@ impl ITfTextInputProcessor_Impl for TryCodeTextService_Impl {
 
     fn Deactivate(&self) -> Result<()> {
         self.composition.clear();
-        *self.mazegaki_state.lock().unwrap() = None;
-        crate::candidate_window::dismiss();
+        *self.session.lock().unwrap() = None;
+        self.clear_windows();
         crate::ime_indicator::dismiss();
 
         // 言語バーボタンの削除
@@ -341,7 +286,6 @@ impl ITfTextInputProcessor_Impl for TryCodeTextService_Impl {
             }
         }
 
-        *self.engine.borrow_mut() = None;
         *self.thread_mgr.borrow_mut() = None;
         *self.client_id.borrow_mut() = 0;
 
@@ -352,12 +296,33 @@ impl ITfTextInputProcessor_Impl for TryCodeTextService_Impl {
 impl ITfCompositionSink_Impl for TryCodeTextService_Impl {
     fn OnCompositionTerminated(
         &self,
-        _ecwrite: u32,
-        _pcomposition: Ref<'_, ITfComposition>,
+        ecwrite: u32,
+        pcomposition: Ref<'_, ITfComposition>,
     ) -> Result<()> {
         self.composition.clear();
-        if let Some(ref mut engine) = *self.engine.borrow_mut() {
-            engine.reset();
+        // アプリ側が入力中のコンポジションを終了した場合（クリックでの移動など）は、
+        // 読み・候補を破棄して、本文に残る未確定文字列（△ と読み・候補）も消す
+        // （CorvusSKK・tsf-tutcode と同じ扱い）。自分で終了した場合は Session は既に
+        // 未確定文字列を持っていないので、何もしない（確定直後のヘルプを消さない）。
+        let was_composing = match self.session.try_lock() {
+            Ok(mut guard) => match guard.as_mut() {
+                Some(session) if session.is_composing() => {
+                    session.reset();
+                    true
+                }
+                _ => false,
+            },
+            Err(_) => false,
+        };
+        if was_composing {
+            if let Some(composition) = pcomposition.as_ref() {
+                unsafe {
+                    if let Ok(range) = composition.GetRange() {
+                        let _ = range.SetText(ecwrite, 0, &[]);
+                    }
+                }
+            }
+            self.clear_windows();
         }
         Ok(())
     }
