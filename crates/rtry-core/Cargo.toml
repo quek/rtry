@@ -2,12 +2,10 @@
 name = "rtry-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-log = { workspace = true }
 thiserror = { workspace = true }
 
-[dev-dependencies]
-env_logger = { workspace = true }
