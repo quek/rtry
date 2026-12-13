@@ -127,8 +127,8 @@ void testMazegaki(Tester &t, Instance &instance) {
     FCITX_ASSERT(t.preedit() == "△きしゃ") << t.preedit();
     FCITX_ASSERT(!t.candidates());
 
-    // Space Space で変換し、Fcitx5 の候補一覧に出る
-    t.type("  ");
+    // Space で変換し、Fcitx5 の候補一覧に出る
+    t.type(" ");
     auto candidates = t.candidates();
     FCITX_ASSERT(candidates);
     // 辞書の「きしゃ」6 件 + 活用語「きし―」+「ゃ」の 1 件
@@ -151,7 +151,7 @@ void testMazegaki(Tester &t, Instance &instance) {
     // 上下キーで移動し、ラベルのキーで確定
     t.type("fj");
     t.type(KISHA);
-    t.type("  ");
+    t.type(" ");
     FCITX_ASSERT(t.press(Key("Down")));
     FCITX_ASSERT(t.press(Key("Down")));
     FCITX_ASSERT(t.press(Key("Up")));
@@ -162,7 +162,7 @@ void testMazegaki(Tester &t, Instance &instance) {
     // 候補一覧でのクリック
     t.type("fj");
     t.type(KISHA);
-    t.type("  ");
+    t.type(" ");
     t.expectCommit("帰社");
     t.candidates()->candidate(3).select(t.ic());
     FCITX_ASSERT(t.preedit().empty()) << t.preedit();
@@ -171,7 +171,7 @@ void testMazegaki(Tester &t, Instance &instance) {
     // Escape で読みの入力に戻り、もう一度 Escape で破棄する
     t.type("fj");
     t.type(KISHA);
-    t.type("  ");
+    t.type(" ");
     FCITX_ASSERT(t.press(Key("Escape")));
     FCITX_ASSERT(t.preedit() == "△きしゃ") << t.preedit();
     FCITX_ASSERT(!t.candidates());
@@ -184,7 +184,7 @@ void testMazegaki(Tester &t, Instance &instance) {
     // 活用語は活用形のまま変換できる
     t.type("fj");
     t.type(AKIRAMENAI);
-    t.type("  ");
+    t.type(" ");
     FCITX_ASSERT(t.preedit() == "△諦めない") << t.preedit();
     t.expectCommit("諦めない");
     FCITX_ASSERT(t.press(Key("Return")));
@@ -192,7 +192,7 @@ void testMazegaki(Tester &t, Instance &instance) {
     // 候補を確定せずに次の打鍵を始めると、選択中の候補が確定する
     t.type("fj");
     t.type(KISHA);
-    t.type("  ");
+    t.type(" ");
     t.expectCommit("記者");
     t.type("1");
     t.expectCommit("ヲ");
@@ -240,7 +240,7 @@ void testStrokeHelp(Tester &t) {
     // 交ぜ書き変換で確定した候補の打ち方を表示する
     t.type("fj");
     t.type(KISHA);
-    t.type("  ");
+    t.type(" ");
     FCITX_ASSERT(t.aux().empty()) << t.aux();
     t.expectCommit("記者");
     FCITX_ASSERT(t.press(Key("Return")));

@@ -9,7 +9,7 @@
 //!
 //! 1. `fj` で読みの入力を始める（未確定文字列に `△` が出る）
 //! 2. 読みを打つ（直接入力できる漢字を混ぜてよい。活用語は活用形のまま打つ）
-//! 3. スペースを入力する操作（既定では Space Space）で変換する
+//! 3. Space で変換する（プレフィックスキーが Space でも、読みの入力中は 3 ストローク入力より変換を優先する）
 //! 4. 候補を選ぶ（確定すると、その文字の打ち方をストロークヘルプとして表示する）
 //!
 //! 変換の開始キーと読みの扱い（全長固定）は tc2 と漢直Win の前置型に合わせている。
@@ -275,19 +275,19 @@ impl Session {
     }
 
     fn handle_char(&mut self, c: char) -> bool {
+        // 読みの入力中の Space は変換の開始。読みの入力中に 3 ストローク入力はまず使わないので、
+        // プレフィックスキーが Space でも変換を優先する（打鍵の途中なら「キー + Space」のまま）
+        if c == ' ' && matches!(self.mazegaki, Mazegaki::Reading(_)) && !self.engine.has_pending_stroke() {
+            self.convert();
+            return true;
+        }
         match self.engine.process_key(c) {
             EngineOutput::Commit(s) => {
                 self.input(&s);
                 true
             }
-            // プレフィックスキーでないスペース: 読みの入力中は変換を始め、それ以外はアプリに渡す
-            EngineOutput::PassThrough => {
-                let reading = matches!(self.mazegaki, Mazegaki::Reading(_));
-                if reading {
-                    self.input(c.encode_utf8(&mut [0; 4]));
-                }
-                reading
-            }
+            // プレフィックスキーでない Space
+            EngineOutput::PassThrough => false,
             EngineOutput::SpecialAction(func) => {
                 self.handle_special(func);
                 true
@@ -299,8 +299,6 @@ impl Session {
     /// 入力された文字列を、読みの入力中なら読みに加え、それ以外は確定する
     fn input(&mut self, s: &str) {
         match &mut self.mazegaki {
-            // 読みの入力中のスペースは変換の開始
-            Mazegaki::Reading(_) if s == " " => self.convert(),
             Mazegaki::Reading(reading) => reading.push_str(s),
             _ => self.commit_text(s),
         }
@@ -471,11 +469,11 @@ mod tests {
         commit
     }
 
-    /// 読みを入力して変換を開始する（fj → 読み → Space Space）
+    /// 読みを入力して変換を開始する（fj → 読み → Space）
     fn convert(s: &mut Session, reading: &str) {
         type_keys(s, "fj");
         assert_eq!(type_text(s, reading), "", "読みは確定されない");
-        type_keys(s, "  ");
+        assert_eq!(type_keys(s, " "), (vec![true], String::new()));
     }
 
     fn preedit(s: &Session) -> (String, bool) {
@@ -570,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn space_space_converts_and_enter_commits() {
+    fn space_converts_and_enter_commits() {
         let mut s = session();
         convert(&mut s, "きしゃ");
         assert_eq!(preedit(&s), ("△記者".to_string(), true));
@@ -605,6 +603,30 @@ mod tests {
         convert(&mut s, "のきしゃ");
         assert!(s.candidates().is_none());
         assert_eq!(preedit(&s), ("△のきしゃ".to_string(), false), "候補が無ければ読みの入力を続ける");
+        assert!(s.handle_key(Key::Char(' ')));
+        assert_eq!(preedit(&s), ("△のきしゃ".to_string(), false), "Space は読みに加えない");
+    }
+
+    #[test]
+    fn space_in_reading_converts_even_if_it_is_prefix_key() {
+        let mut s = session(); // プレフィックスキーは Space
+        type_keys(&mut s, "fj");
+        type_text(&mut s, "きしゃ");
+        // 3 ストローク入力のプレフィックスにはならず、Space 1 回で変換する
+        assert_eq!(type_keys(&mut s, " "), (vec![true], String::new()));
+        assert_eq!(s.candidates().unwrap().0, ["記者", "汽車", "貴社"]);
+        assert_eq!(preedit(&s), ("△記者".to_string(), true));
+    }
+
+    #[test]
+    fn key_then_space_in_reading_adds_key() {
+        let mut s = session();
+        type_keys(&mut s, "fj");
+        type_text(&mut s, "きしゃ");
+        // 打鍵の途中の Space は変換ではなく「キー + Space」（そのキーの文字）
+        assert_eq!(type_keys(&mut s, "a "), (vec![true, true], String::new()));
+        assert_eq!(preedit(&s), ("△きしゃa".to_string(), false));
+        assert!(s.candidates().is_none());
     }
 
     #[test]
@@ -856,14 +878,34 @@ mod tests {
         let mut s = session();
         // 待機中 → 打鍵の途中 → 読みの入力中 → 候補の選択中、の各状態で確認する
         let steps = [
+            // 待機中、打鍵の途中
             Key::Char('-'),
             Key::Backspace,
             Key::Char('1'),
             Key::Backspace,
+            // 読みの入力中（読みが空のときの Space、打鍵の途中の Space、BS を含む）
             Key::Char('f'),
             Key::Char('j'),
-            Key::Char('-'),
+            Key::Char(' '),
+            Key::Char('h'),
+            Key::Char('r'),
+            Key::Char('j'),
+            Key::Char('s'),
+            Key::Char('t'),
+            Key::Char('t'),
+            Key::Char('a'),
+            Key::Char(' '),
             Key::Backspace,
+            // Space で変換して候補の選択中へ。Escape で読みの入力に戻る
+            Key::Char(' '),
+            Key::Char(' '),
+            Key::Down,
+            Key::Escape,
+            // 配列にないキーは読みを確定してアプリに渡す
+            Key::Char('-'),
+            // 候補の選択中の Other は候補を確定してアプリに渡す
+            Key::Char('f'),
+            Key::Char('j'),
             Key::Char('h'),
             Key::Char('r'),
             Key::Char('j'),
@@ -871,12 +913,14 @@ mod tests {
             Key::Char('t'),
             Key::Char('t'),
             Key::Char(' '),
-            Key::Char(' '),
-            Key::Down,
             Key::Other,
             Key::Escape,
         ];
+        // (読みの入力中か, 候補の選択中か, 打鍵の途中か)
+        let state = |s: &Session| (s.is_composing(), s.candidates().is_some(), s.engine.has_pending_stroke());
+        let mut visited = Vec::new();
         for key in steps {
+            visited.push(state(&s));
             let before = (preedit(&s), s.candidates().map(|(c, i)| (c.to_vec(), i)));
             let expected = s.would_consume(key);
             let after = (preedit(&s), s.candidates().map(|(c, i)| (c.to_vec(), i)));
@@ -884,6 +928,16 @@ mod tests {
             assert_eq!(s.take_commit(), "", "would_consume({key:?}) must not commit");
             assert_eq!(s.handle_key(key), expected, "key: {key:?}");
             s.take_commit();
+        }
+        // 手順の途中で読みの入力が終わって、以降を待機中のまま確認していないこと
+        for expected in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            assert!(visited.contains(&expected), "state {expected:?} is not covered");
         }
     }
 
@@ -894,7 +948,7 @@ mod tests {
         type_keys(&mut s, "fj");
         assert!(s.is_composing());
         type_text(&mut s, "きしゃ");
-        type_keys(&mut s, "  ");
+        type_keys(&mut s, " ");
         assert!(s.is_composing());
         s.handle_key(Key::Enter);
         assert!(!s.is_composing());
