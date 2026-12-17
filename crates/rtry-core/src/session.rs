@@ -157,6 +157,11 @@ impl Session {
         !matches!(self.mazegaki, Mazegaki::Off)
     }
 
+    /// 打鍵の途中（第 1 打鍵などを受け付けて、次の打鍵を待っている）か
+    pub fn has_pending_stroke(&self) -> bool {
+        self.engine.has_pending_stroke()
+    }
+
     /// 3 ストローク入力のプレフィックスキー
     pub fn ext_prefix_key(&self) -> char {
         self.engine.ext_prefix_key()

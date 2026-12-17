@@ -31,6 +31,9 @@ pub struct RtrySession {
     labels: Vec<CString>,
 }
 
+/// 打鍵の途中を示す未確定文字列
+const PENDING_STROKE_MARK: &str = "・";
+
 /// セッションの状態を C の文字列にしたもの
 #[derive(Default)]
 struct View {
@@ -49,6 +52,11 @@ impl View {
         let preedit = session.preedit();
         let (plain, focus) = if preedit.converting {
             (preedit.mark.to_string(), preedit.text)
+        } else if preedit.text.is_empty() && session.has_pending_stroke() {
+            // 打鍵の途中も未確定文字列を出す。出さないとアプリには何も届かず、
+            // Google スプレッドシートのように未確定文字列で入力開始を検知するアプリで
+            // セルの編集が始まらない（mozc は第 1 打鍵から未確定文字列を出す）
+            (PENDING_STROKE_MARK.to_string(), "")
         } else {
             (format!("{}{}", preedit.mark, preedit.text), "")
         };
