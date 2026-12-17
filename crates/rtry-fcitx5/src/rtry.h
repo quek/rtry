@@ -29,9 +29,7 @@ void rtry_session_free(RtrySession *session);
 /// キー押下を処理する。keysym と states は fcitx::Key の sym() と states() の値。
 /// キーを消費したら true を返す。
 bool rtry_session_key(RtrySession *session, uint32_t keysym, uint32_t states);
-/// 候補を位置（全候補の中での番号）で指定して確定する。
-void rtry_session_select(RtrySession *session, size_t index);
-/// 未確定文字列をそのまま確定する。
+/// 未確定文字列を確定する（候補の選択中は読みを確定する）。
 void rtry_session_commit_preedit(RtrySession *session);
 /// カーソルの前の文字のストロークヘルプを表示する。
 /// rtry_session_key の後で rtry_session_wants_char_help が true のときに呼ぶ。
@@ -48,22 +46,21 @@ void rtry_session_reset(RtrySession *session);
 bool rtry_session_wants_char_help(const RtrySession *session);
 /// 直前の操作で確定した文字列（無ければ空文字列）
 const char *rtry_session_commit(const RtrySession *session);
-/// 未確定文字列のうち下線で表示する部分
+/// 未確定文字列（下線で表示する）
 const char *rtry_session_preedit(const RtrySession *session);
-/// 未確定文字列のうち強調して表示する部分（選択中の候補）。下線部分の後ろに続く
-const char *rtry_session_preedit_focus(const RtrySession *session);
 /// 補助テキスト（ストロークヘルプ）。無ければ空文字列
 const char *rtry_session_aux(const RtrySession *session);
 /// 候補の数（候補の選択中でなければ 0）
 size_t rtry_session_candidate_count(const RtrySession *session);
+/// index 番目の候補の行（候補と打ち方。例: 「記者 yi ir」）
 const char *rtry_session_candidate(const RtrySession *session, size_t index);
-/// 選択中の候補の位置
+/// 選択中の候補の位置（表示するページもこれで決める）
 size_t rtry_session_candidate_selected(const RtrySession *session);
+/// 選択中の候補を強調表示するか（↑↓ などで候補を選んだときだけ true）
+bool rtry_session_candidate_highlight(const RtrySession *session);
 
 /// 候補一覧の 1 ページあたりの候補数
 size_t rtry_page_size(void);
-/// ページ内の index 番目 (index < rtry_page_size()) の候補に付けるラベル
-const char *rtry_session_candidate_label(const RtrySession *session, size_t index);
 
 #ifdef __cplusplus
 }

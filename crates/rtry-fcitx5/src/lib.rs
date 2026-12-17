@@ -27,8 +27,6 @@ pub struct RtrySession {
     session: Session,
     /// 直前の操作の結果（C 側に渡す文字列の実体）
     view: View,
-    /// 候補のラベル（セッションの間は変わらない）
-    labels: Vec<CString>,
 }
 
 /// セッションの状態を C の文字列にしたもの
@@ -36,39 +34,42 @@ pub struct RtrySession {
 struct View {
     commit: CString,
     preedit: CString,
-    preedit_focus: CString,
     aux: CString,
     wants_char_help: bool,
+    /// 候補一覧の行（候補と打ち方）
     candidates: Vec<CString>,
     selected: usize,
+    /// 選択中の候補を強調表示するか
+    highlight: bool,
 }
 
 impl View {
     fn new(session: &mut Session) -> Self {
         let commit = to_cstring(session.take_commit());
         let preedit = session.preedit();
-        let (plain, focus) = if preedit.converting {
-            (preedit.mark.to_string(), preedit.text)
-        } else if let strokes = session.pending_strokes()
+        let preedit = if let strokes = session.pending_strokes()
             && preedit.text.is_empty()
             && !strokes.is_empty()
         {
             // 打鍵の途中も、打ったキーを未確定文字列として出す。出さないとアプリには何も届かず、
             // Google スプレッドシートのように未確定文字列で入力開始を検知するアプリで
             // セルの編集が始まらない（mozc は第 1 打鍵から未確定文字列を出す）
-            (strokes, "")
+            strokes
         } else {
-            (format!("{}{}", preedit.mark, preedit.text), "")
+            format!("{}{}", preedit.mark, preedit.text)
         };
-        let (candidates, selected) = session.candidates().unwrap_or_default();
+        let (candidates, selected, highlight) = session
+            .candidates()
+            .map(|c| (c.lines.into_iter().map(to_cstring).collect(), c.selected, c.highlight))
+            .unwrap_or_default();
         View {
             commit,
-            preedit: to_cstring(plain),
-            preedit_focus: to_cstring(focus),
+            preedit: to_cstring(preedit),
             aux: to_cstring(session.help().unwrap_or_default()),
             wants_char_help: session.wants_char_help(),
-            candidates: candidates.iter().map(|c| to_cstring(c.as_str())).collect(),
+            candidates,
             selected,
+            highlight,
         }
     }
 }
@@ -181,16 +182,7 @@ pub unsafe extern "C" fn rtry_data_free(data: *mut RtryData) {
 pub unsafe extern "C" fn rtry_session_new(data: *const RtryData) -> *mut RtrySession {
     let data = unsafe { &*data };
     let session = Session::new(data.table.clone(), data.dict.clone(), data.ext_prefix_key);
-    let labels = session
-        .candidate_labels()
-        .iter()
-        .map(|label| to_cstring(format!("{label}. ")))
-        .collect();
-    Box::into_raw(Box::new(RtrySession {
-        session,
-        view: View::default(),
-        labels,
-    }))
+    Box::into_raw(Box::new(RtrySession { session, view: View::default() }))
 }
 
 /// # Safety
@@ -213,13 +205,6 @@ pub unsafe extern "C" fn rtry_session_key(
     states: u32,
 ) -> bool {
     unsafe { &mut *session }.update(|s| s.handle_key(to_key(keysym, states)))
-}
-
-/// # Safety
-/// 上記のとおり
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rtry_session_select(session: *mut RtrySession, index: usize) {
-    unsafe { &mut *session }.update(|s| s.select_candidate(index));
 }
 
 /// # Safety
@@ -282,13 +267,6 @@ pub unsafe extern "C" fn rtry_session_preedit(session: *const RtrySession) -> *c
 /// # Safety
 /// 上記のとおり
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rtry_session_preedit_focus(session: *const RtrySession) -> *const c_char {
-    unsafe { &*session }.view.preedit_focus.as_ptr()
-}
-
-/// # Safety
-/// 上記のとおり
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rtry_session_candidate_count(session: *const RtrySession) -> usize {
     unsafe { &*session }.view.candidates.len()
 }
@@ -317,16 +295,11 @@ pub extern "C" fn rtry_page_size() -> usize {
     PAGE_SIZE
 }
 
-/// 範囲外の `index` には空文字列を返す
-///
 /// # Safety
 /// 上記のとおり
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rtry_session_candidate_label(
-    session: *const RtrySession,
-    index: usize,
-) -> *const c_char {
-    c_str_at(&unsafe { &*session }.labels, index)
+pub unsafe extern "C" fn rtry_session_candidate_highlight(session: *const RtrySession) -> bool {
+    unsafe { &*session }.view.highlight
 }
 
 fn c_str_at(strings: &[CString], index: usize) -> *const c_char {
@@ -341,7 +314,6 @@ const STATE_SHIFT: u32 = 1 << 0;
 /// Ctrl, Alt, Hyper, Super, Super2, Hyper2, Meta
 const STATE_COMMAND_MASK: u32 = 1 << 2 | 1 << 3 | 1 << 5 | 1 << 6 | 1 << 26 | 1 << 27 | 1 << 28;
 
-const KEYSYM_SPACE: u32 = 0x20;
 const KEYSYM_BACKSPACE: u32 = 0xff08;
 const KEYSYM_RETURN: u32 = 0xff0d;
 const KEYSYM_ESCAPE: u32 = 0xff1b;
@@ -357,7 +329,6 @@ fn to_key(keysym: u32, states: u32) -> Key {
     }
     let shift = states & STATE_SHIFT != 0;
     match keysym {
-        KEYSYM_SPACE if shift => Key::ShiftSpace,
         // 印字可能な ASCII はキーシンボルが文字コードと一致する。
         // Shift 付きは直接入力（大文字・記号）として扱うので打鍵にしない。
         // CapsLock で大文字になっている場合は打鍵として扱う。
@@ -391,7 +362,7 @@ mod tests {
     #[test]
     fn modified_keys_are_not_strokes() {
         assert_eq!(to_key('A' as u32, STATE_SHIFT), Key::Other);
-        assert_eq!(to_key(KEYSYM_SPACE, STATE_SHIFT), Key::ShiftSpace);
+        assert_eq!(to_key(' ' as u32, STATE_SHIFT), Key::Other);
         assert_eq!(to_key('c' as u32, 1 << 2), Key::Other); // Ctrl+c
         assert_eq!(to_key('x' as u32, 1 << 3), Key::Other); // Alt+x
         assert_eq!(to_key('l' as u32, 1 << 6), Key::Other); // Super+l

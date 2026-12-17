@@ -113,28 +113,7 @@ public:
         sync(event.inputContext());
     }
 
-    // 候補一覧でクリックされた候補を確定する
-    void select(fcitx::InputContext *ic, size_t index) {
-        rtry_session_select(session(ic), index);
-        sync(ic);
-    }
-
 private:
-    class Candidate final : public fcitx::CandidateWord {
-    public:
-        Candidate(Engine *engine, const char *text, size_t index)
-            : fcitx::CandidateWord(fcitx::Text(text)), engine_(engine),
-              index_(index) {}
-        // sync が候補一覧を作り直すので、この呼び出しの後は this を使えない
-        void select(fcitx::InputContext *ic) const override {
-            engine_->select(ic, index_);
-        }
-
-    private:
-        Engine *engine_;
-        size_t index_;
-    };
-
     RtrySession *session(fcitx::InputContext *ic) {
         return ic->propertyFor(&factory_)->session();
     }
@@ -153,9 +132,6 @@ private:
         if (const char *text = rtry_session_preedit(s); *text != '\0') {
             preedit.append(text, fcitx::TextFormatFlag::Underline);
         }
-        if (const char *text = rtry_session_preedit_focus(s); *text != '\0') {
-            preedit.append(text, fcitx::TextFormatFlag::HighLight);
-        }
         preedit.setCursor(static_cast<int>(preedit.textLength()));
         // アプリが未確定文字列を表示できなければ、候補ウィンドウ側に表示する
         if (ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit)) {
@@ -164,21 +140,22 @@ private:
             panel.setPreedit(preedit);
         }
 
+        // 候補は打って選ぶので、ラベルは付けず（setLabels を呼ばなければ空）、
+        // クリックしても確定しない。候補の行には打ち方が入っている。
+        // 選択は ↑↓ などで選んだときだけ強調表示する（カーソル -1 で強調なし）
         if (const size_t count = rtry_session_candidate_count(s); count > 0) {
             const size_t pageSize = rtry_page_size();
             const size_t selected = rtry_session_candidate_selected(s);
-            std::vector<std::string> labels;
-            for (size_t i = 0; i < pageSize; i++) {
-                labels.emplace_back(rtry_session_candidate_label(s, i));
-            }
             auto list = std::make_unique<fcitx::CommonCandidateList>();
             list->setPageSize(static_cast<int>(pageSize));
-            list->setLabels(labels);
             list->setLayoutHint(fcitx::CandidateLayoutHint::Vertical);
             for (size_t i = 0; i < count; i++) {
-                list->append<Candidate>(this, rtry_session_candidate(s, i), i);
+                list->append<fcitx::DisplayOnlyCandidateWord>(
+                    fcitx::Text(rtry_session_candidate(s, i)));
             }
-            list->setGlobalCursorIndex(static_cast<int>(selected));
+            list->setGlobalCursorIndex(rtry_session_candidate_highlight(s)
+                                           ? static_cast<int>(selected)
+                                           : -1);
             list->setPage(static_cast<int>(selected / pageSize));
             panel.setCandidateList(std::move(list));
         }

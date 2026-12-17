@@ -64,6 +64,15 @@ impl StrokeSequence {
             }
         }
     }
+
+    /// 打つキーを並べた文字列（例: "ak"、3 打鍵は `prefix` を前に付けて "␣xy"）
+    pub fn to_keys(&self, keys: &[char; 40], prefix: char) -> String {
+        let key = |i: usize| keys.get(i).copied().unwrap_or('?');
+        match *self {
+            StrokeSequence::TwoStroke(first, second) => format!("{}{}", key(first), key(second)),
+            StrokeSequence::ThreeStroke(first, second) => format!("{prefix}{}{}", key(first), key(second)),
+        }
+    }
 }
 
 /// 特殊機能の定義

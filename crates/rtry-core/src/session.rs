@@ -10,10 +10,17 @@
 //! 1. `fj` で読みの入力を始める（未確定文字列に `△` が出る）
 //! 2. 読みを打つ（直接入力できる漢字を混ぜてよい。活用語は活用形のまま打つ）
 //! 3. Space で変換する（プレフィックスキーが Space でも、読みの入力中は 3 ストローク入力より変換を優先する）
-//! 4. 候補を選ぶ（確定すると、その文字の打ち方をストロークヘルプとして表示する）
+//! 4. 候補一覧に出る打ち方（例: `記者 yi ir`）を見て、入れたい候補の字を打つ。
+//!    打った字と合う候補が 1 つに決まって打ち終えたら確定する。打っている途中も候補一覧は変えない
+//!    （見ている打ち方の位置が動かないように）。確定した候補の打ち方は `44` で表示できる
+//!
+//! 変換して確定するのではなく打たせるのは、打ち方を憶えるため。読みと共通する前後の部分
+//! （直接入力した字や活用語尾）と、打ち方の無い字は打たなくてよい。打つ字が無い候補と、
+//! 打ち終えても候補が 1 つに決まらないときは、↑↓ で選んで Enter で確定する。
 //!
 //! 変換の開始キーと読みの扱い（全長固定）は tc2 と漢直Win の前置型に合わせている。
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::engine::{Engine, EngineOutput, EngineState};
@@ -26,7 +33,7 @@ pub const PAGE_SIZE: usize = 10;
 /// 文字ヘルプ用に覚えておく確定文字列の最大文字数
 const MAX_RECENT_CHARS: usize = 10;
 
-/// 読みの入力中・変換中を示すマーク（未確定文字列の先頭に表示する）
+/// 読みの入力中・候補の選択中を示すマーク（未確定文字列の先頭に表示する）
 const MAZEGAKI_MARK: &str = "△";
 
 /// フロントエンドから渡すキー（押下のみ。修飾キー単体は渡さない）
@@ -34,7 +41,6 @@ const MAZEGAKI_MARK: &str = "△";
 pub enum Key {
     /// 修飾なしの印字可能キー（Space は `Char(' ')`）
     Char(char),
-    ShiftSpace,
     Backspace,
     Enter,
     Escape,
@@ -47,14 +53,23 @@ pub enum Key {
 }
 
 /// 未確定文字列
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct Preedit<'a> {
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Preedit {
     /// 先頭に表示するマーク（交ぜ書き変換中でなければ空）
     pub mark: &'static str,
-    /// 読み、または選択中の候補
-    pub text: &'a str,
-    /// `text` が選択中の候補なら true（強調表示する）
-    pub converting: bool,
+    /// 読み、または候補の選択中に打ち終えた部分
+    pub text: String,
+}
+
+/// 候補一覧（表示用）
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidates<'a> {
+    /// 候補と打ち方を並べた行（例: `記者 yi ir`）
+    pub lines: Vec<&'a str>,
+    /// 選択中の候補の位置（表示するページもこれで決める）
+    pub selected: usize,
+    /// 選択中の候補を強調表示するか（↑↓ などで候補を選んだときだけ）
+    pub highlight: bool,
 }
 
 /// 交ぜ書き変換の状態
@@ -63,12 +78,114 @@ enum Mazegaki {
     Off,
     /// 読みの入力中
     Reading(String),
-    /// 候補の選択中（`candidates` は空でない）
-    Selecting {
-        reading: String,
-        candidates: Vec<String>,
-        selected: usize,
-    },
+    /// 候補の選択中
+    Selecting(Selection),
+}
+
+/// 変換の候補
+struct Candidate {
+    text: String,
+    /// 打つ範囲（読みと共通する前後の部分を除いた、`text` の中の文字の位置）
+    body: Range<usize>,
+    /// 打つ字と、その字の終わりの位置（`text` の中での文字数）。
+    /// 打つ範囲のうち、打ち方の無い字は含まない
+    keys: Vec<(char, usize)>,
+    /// 候補一覧に出す行（候補と、打つ範囲の字ごとのキー列。例: `記者 yi ir`）。
+    /// 打っている途中でも変えない（見ている打ち方の位置が動かないように）
+    line: String,
+}
+
+impl Candidate {
+    /// `prefix` は 3 ストローク入力のプレフィックスキーの表示
+    fn new(text: String, reading: &str, table: &TryCodeTable, prefix: char) -> Self {
+        let chars: Vec<char> = text.chars().collect();
+        let reading: Vec<char> = reading.chars().collect();
+        let common_prefix = chars.iter().zip(&reading).take_while(|(a, b)| a == b).count();
+        let common_suffix = chars
+            .iter()
+            .rev()
+            .zip(reading.iter().rev())
+            .take(chars.len().min(reading.len()) - common_prefix)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let body: Range<usize> = common_prefix..chars.len() - common_suffix;
+
+        let layout = table.key_layout_40();
+        let mut keys = Vec::new();
+        let mut line = text.clone();
+        for i in body.clone() {
+            let strokes = table.reverse_lookup(chars[i].encode_utf8(&mut [0; 4]));
+            line.push(' ');
+            if strokes.is_empty() {
+                line.push('?');
+                continue;
+            }
+            keys.push((chars[i], i + 1));
+            let strokes: Vec<String> = strokes.iter().map(|s| s.to_keys(layout, prefix)).collect();
+            line.push_str(&strokes.join("/"));
+        }
+        Candidate { text, body, keys, line }
+    }
+
+    /// 打つ範囲の打ち方（確定した後に `44` で表示する）
+    fn help(&self, table: &TryCodeTable) -> String {
+        let body: String = self.text.chars().take(self.body.end).skip(self.body.start).collect();
+        table.stroke_help(&body)
+    }
+
+    /// 打った字の並び `typed` が、この候補の打つ字の先頭と合うか
+    fn matches(&self, typed: &[char]) -> bool {
+        typed.len() <= self.keys.len() && self.keys.iter().zip(typed).all(|((k, _), t)| k == t)
+    }
+}
+
+/// 候補の選択中の状態
+#[derive(Clone)]
+struct Selection {
+    reading: String,
+    /// 候補（打っている途中でも絞り込まない。並びも表示も変えない）。
+    /// 変換した後は変わらないので、`Session::would_consume` での複製が安く済むように共有する
+    candidates: Arc<[Candidate]>,
+    /// 打った字（どれかの候補の打つ字の先頭と合う）
+    typed: Vec<char>,
+    /// 選択中の候補の位置
+    selected: usize,
+    /// ↑↓ などで候補を選んだか。選ぶまでは選択を強調表示せず、
+    /// Enter では打った字と合う最初の候補（未確定文字列に出ているもの）を確定する
+    chosen: bool,
+}
+
+impl Selection {
+    /// 未確定文字列に出し、Enter で確定する候補の位置。
+    /// ↑↓ などで選んでいればその候補（選んだ候補は必ず打った字と合う）。
+    /// 選んでいなければ打ち終えた最初の候補、無ければ打った字と合う最初の候補。
+    /// 何も打たず選んでもいなければ None（未確定文字列は読みのまま、Enter では確定しない）
+    fn current(&self) -> Option<usize> {
+        if self.chosen {
+            return Some(self.selected);
+        }
+        if self.typed.is_empty() {
+            return None;
+        }
+        self.candidates
+            .iter()
+            .position(|c| self.is_completed(c))
+            .or_else(|| self.candidates.iter().position(|c| c.matches(&self.typed)))
+    }
+
+    /// `from` から `step` ずつ進めて、最初に打った字と合う候補の位置（`from` 自身も含む。一巡する）
+    fn find_matching(&self, from: usize, step: isize) -> usize {
+        let len = self.candidates.len() as isize;
+        (0..len)
+            .map(|n| (from as isize + n * step).rem_euclid(len) as usize)
+            .find(|&i| self.candidates[i].matches(&self.typed))
+            .unwrap_or(from)
+    }
+
+    /// 打つ字を打ち終えたか
+    fn is_completed(&self, candidate: &Candidate) -> bool {
+        candidate.matches(&self.typed) && candidate.keys.len() == self.typed.len()
+    }
 }
 
 /// 入力セッション
@@ -77,8 +194,6 @@ pub struct Session {
     engine: Engine,
     dict: Option<Arc<MazegakiDictionary>>,
     mazegaki: Mazegaki,
-    /// 候補を選ぶキー（キー配列の 3 段目）
-    labels: [char; PAGE_SIZE],
     /// フロントエンドがまだ取り出していない確定文字列
     commit: String,
     /// 最近確定した文字列（文字ヘルプで、カーソルの前の文字を取得できないときに使う）
@@ -99,13 +214,10 @@ impl Session {
         dict: Option<Arc<MazegakiDictionary>>,
         ext_prefix_key: char,
     ) -> Self {
-        let mut labels = [' '; PAGE_SIZE];
-        labels.copy_from_slice(&table.key_layout_40()[20..30]);
         Session {
             engine: Engine::with_shared_table(table, ext_prefix_key),
             dict,
             mazegaki: Mazegaki::Off,
-            labels,
             commit: String::new(),
             recent: String::new(),
             help: None,
@@ -133,9 +245,6 @@ impl Session {
     }
 
     fn dispatch_key(&mut self, key: Key) -> bool {
-        if matches!(self.mazegaki, Mazegaki::Selecting { .. }) && self.handle_selecting(key) {
-            return true;
-        }
         match key {
             // 打鍵になるのは配列のキー・プレフィックスキー・スペースだけ。
             // それ以外の文字は Enter や矢印と同じ扱い（打鍵の途中なら取り消して、アプリに渡す）
@@ -181,57 +290,46 @@ impl Session {
     }
 
     /// 未確定文字列
-    pub fn preedit(&self) -> Preedit<'_> {
-        match &self.mazegaki {
-            Mazegaki::Off => Preedit::default(),
-            Mazegaki::Reading(reading) => Preedit {
-                mark: MAZEGAKI_MARK,
-                text: reading,
-                converting: false,
+    pub fn preedit(&self) -> Preedit {
+        let text = match &self.mazegaki {
+            Mazegaki::Off => return Preedit::default(),
+            Mazegaki::Reading(reading) => reading.clone(),
+            // Enter で確定する候補なら（打ち終えていれば）全体、打ち途中なら打ち終えた部分。
+            // 対象が無いか、まだ何も打っていなければ読み
+            Mazegaki::Selecting(sel) => match sel.current().map(|i| &sel.candidates[i]) {
+                Some(candidate) if sel.is_completed(candidate) => candidate.text.clone(),
+                Some(candidate) if !sel.typed.is_empty() => {
+                    candidate.text.chars().take(candidate.keys[sel.typed.len() - 1].1).collect()
+                }
+                _ => sel.reading.clone(),
             },
-            Mazegaki::Selecting { candidates, selected, .. } => Preedit {
-                mark: MAZEGAKI_MARK,
-                text: &candidates[*selected],
-                converting: true,
-            },
-        }
+        };
+        Preedit { mark: MAZEGAKI_MARK, text }
     }
 
-    /// 候補一覧と選択中の候補の位置（候補の選択中でなければ None）
-    pub fn candidates(&self) -> Option<(&[String], usize)> {
-        match &self.mazegaki {
-            Mazegaki::Selecting { candidates, selected, .. } => Some((candidates, *selected)),
-            _ => None,
-        }
+    /// 候補一覧。候補の選択中でなければ None
+    pub fn candidates(&self) -> Option<Candidates<'_>> {
+        let Mazegaki::Selecting(sel) = &self.mazegaki else {
+            return None;
+        };
+        Some(Candidates {
+            lines: sel.candidates.iter().map(|c| c.line.as_str()).collect(),
+            selected: sel.selected,
+            highlight: sel.chosen,
+        })
     }
 
-    /// 候補を選ぶキー（ページ内の位置順）
-    pub fn candidate_labels(&self) -> &[char; PAGE_SIZE] {
-        &self.labels
-    }
-
-    /// 候補を位置で指定して確定する（マウスでの選択用）
-    pub fn select_candidate(&mut self, index: usize) {
-        if let Mazegaki::Selecting { candidates, selected, .. } = &mut self.mazegaki
-            && index < candidates.len()
-        {
-            *selected = index;
-            self.commit_preedit();
-        }
-    }
-
-    /// 未確定文字列をそのまま確定する（入力メソッドの切り替え時など）
+    /// 未確定文字列を確定する（入力メソッドの切り替え時など）
     ///
-    /// 候補を確定したときは、次から直接入力できるようにその打ち方を表示する。
+    /// 候補の選択中は読みを確定する（打たずに候補を入力できないようにする）。
     pub fn commit_preedit(&mut self) {
         self.engine.reset();
-        let Preedit { text, converting, .. } = self.preedit();
-        let text = text.to_string();
-        if converting {
-            self.show_help(self.engine.table().stroke_help(&text));
+        match std::mem::replace(&mut self.mazegaki, Mazegaki::Off) {
+            Mazegaki::Reading(reading) | Mazegaki::Selecting(Selection { reading, .. }) => {
+                self.commit_text(&reading);
+            }
+            Mazegaki::Off => {}
         }
-        self.commit_text(&text);
-        self.mazegaki = Mazegaki::Off;
     }
 
     /// 打鍵の途中状態と未確定文字列を破棄する（フォーカス移動時など）
@@ -299,8 +397,8 @@ impl Session {
                 self.input(&s);
                 true
             }
-            // プレフィックスキーでない Space
-            EngineOutput::PassThrough => false,
+            // プレフィックスキーでない Space。候補の選択中は、どの候補にも合わない打鍵と同じく捨てる
+            EngineOutput::PassThrough => matches!(self.mazegaki, Mazegaki::Selecting(_)),
             EngineOutput::SpecialAction(func) => {
                 self.handle_special(func);
                 true
@@ -309,11 +407,55 @@ impl Session {
         }
     }
 
-    /// 入力された文字列を、読みの入力中なら読みに加え、それ以外は確定する
+    /// 入力された文字列を、読みの入力中なら読みに加え、候補の選択中なら候補の字として打ち、
+    /// それ以外は確定する
     fn input(&mut self, s: &str) {
         match &mut self.mazegaki {
             Mazegaki::Reading(reading) => reading.push_str(s),
-            _ => self.commit_text(s),
+            Mazegaki::Selecting(_) => self.type_candidate(s),
+            Mazegaki::Off => self.commit_text(s),
+        }
+    }
+
+    /// 候補の字を打つ。どの候補にも合わなければ捨てる。
+    /// 打った字と合う候補が 1 つだけになり、それを打ち終えたら確定する。
+    /// 打ち終えた候補があっても、ほかに合う候補が残っていれば待つ
+    /// （「簡單」の「單」のように打ち方の無い字があると、「簡」だけで打ち終えてしまうため）
+    fn type_candidate(&mut self, s: &str) {
+        let Mazegaki::Selecting(sel) = &mut self.mazegaki else {
+            return;
+        };
+        let typed: Vec<char> = sel.typed.iter().copied().chain(s.chars()).collect();
+        if !sel.candidates.iter().any(|c| c.matches(&typed)) {
+            return;
+        }
+        sel.typed = typed;
+        // 選んでいた候補と合わなくなったら選択を解く（強調表示をやめ、打った字と合う候補に任せる）
+        if sel.chosen && !sel.candidates[sel.selected].matches(&sel.typed) {
+            sel.chosen = false;
+        }
+        let unique = {
+            let mut matching = (0..sel.candidates.len()).filter(|&i| sel.candidates[i].matches(&sel.typed));
+            match (matching.next(), matching.next()) {
+                (Some(i), None) if sel.is_completed(&sel.candidates[i]) => Some(i),
+                _ => None,
+            }
+        };
+        if let Some(index) = unique {
+            self.commit_candidate(index);
+        }
+    }
+
+    /// `index` 番目の候補を確定して交ぜ書き変換を終える。その打ち方は `44` で表示できるようにする
+    fn commit_candidate(&mut self, index: usize) {
+        let Mazegaki::Selecting(sel) = std::mem::replace(&mut self.mazegaki, Mazegaki::Off) else {
+            return;
+        };
+        let candidate = &sel.candidates[index];
+        self.commit_text(&candidate.text);
+        let help = candidate.help(&self.engine.table());
+        if !help.is_empty() {
+            self.last_help = Some(help);
         }
     }
 
@@ -350,12 +492,16 @@ impl Session {
         if had_pending_stroke && key == Key::Backspace {
             return true;
         }
-        let Mazegaki::Reading(reading) = &mut self.mazegaki else {
-            // アプリが 1 文字消すので、覚えている確定文字列も合わせる
-            if key == Key::Backspace {
-                self.recent.pop();
+        let reading = match &mut self.mazegaki {
+            Mazegaki::Reading(reading) => reading,
+            Mazegaki::Selecting(_) => return self.handle_selecting(key),
+            Mazegaki::Off => {
+                // アプリが 1 文字消すので、覚えている確定文字列も合わせる
+                if key == Key::Backspace {
+                    self.recent.pop();
+                }
+                return false;
             }
-            return false;
         };
         match key {
             Key::Backspace => {
@@ -387,45 +533,68 @@ impl Session {
             return;
         };
         if let Some(candidates) = dict.find_whole_match(reading) {
-            self.mazegaki = Mazegaki::Selecting {
+            let table = self.engine.table();
+            // Space は見えないので記号で表す
+            let prefix = match self.engine.ext_prefix_key() {
+                ' ' => '␣',
+                key => key,
+            };
+            let candidates =
+                candidates.into_iter().map(|c| Candidate::new(c, reading, &table, prefix)).collect();
+            self.mazegaki = Mazegaki::Selecting(Selection {
                 reading: std::mem::take(reading),
                 candidates,
+                typed: Vec::new(),
                 selected: 0,
-            };
+                chosen: false,
+            });
         }
     }
 
-    /// 候補の選択中のキー処理。
-    /// false を返したときは候補を確定済みで、キーは通常どおり処理する
+    /// 候補の選択中の、打鍵にならないキーの処理（打鍵の途中状態は取り消し済み）。
+    /// false を返したときは読みを確定済みで、キーはアプリに渡す
     fn handle_selecting(&mut self, key: Key) -> bool {
-        let Mazegaki::Selecting { reading, candidates, selected } = &mut self.mazegaki else {
+        let Mazegaki::Selecting(sel) = &mut self.mazegaki else {
             return false;
         };
-        let len = candidates.len();
-        let page_start = *selected / PAGE_SIZE * PAGE_SIZE;
-        match key {
-            Key::Char(' ') | Key::Down => *selected = (*selected + 1) % len,
-            Key::ShiftSpace | Key::Up => *selected = (*selected + len - 1) % len,
-            // 次のページの先頭（最後のページからは最初のページへ）
+        let len = sel.candidates.len();
+        let page_start = sel.selected / PAGE_SIZE * PAGE_SIZE;
+        // ↑↓ とページ送りは、打った字と合わない候補を飛ばす（合わない候補は確定できないため）
+        let moved = match key {
+            // まだ選んでいなければ、最初の ↑↓ は未確定文字列に出ている候補（無ければ先頭）を強調表示する
+            Key::Down | Key::Up if !sel.chosen => Some(sel.current().unwrap_or(0)),
+            Key::Down => Some(sel.find_matching(sel.selected + 1, 1)),
+            Key::Up => Some(sel.find_matching(sel.selected + len - 1, -1)),
+            // 次のページ（最後のページからは最初のページへ）
             Key::PageDown => {
-                *selected = if page_start + PAGE_SIZE < len { page_start + PAGE_SIZE } else { 0 };
+                let next = if page_start + PAGE_SIZE < len { page_start + PAGE_SIZE } else { 0 };
+                Some(sel.find_matching(next, 1))
             }
-            // 前のページの先頭（最初のページからは最後のページへ）
+            // 前のページ（最初のページからは最後のページへ）
             Key::PageUp => {
-                *selected = page_start.checked_sub(PAGE_SIZE).unwrap_or((len - 1) / PAGE_SIZE * PAGE_SIZE);
+                let prev = page_start.checked_sub(PAGE_SIZE).unwrap_or((len - 1) / PAGE_SIZE * PAGE_SIZE);
+                Some(sel.find_matching(prev, 1))
             }
-            Key::Enter => self.commit_preedit(),
-            // 読みの入力に戻る
-            Key::Escape | Key::Backspace => {
-                self.mazegaki = Mazegaki::Reading(std::mem::take(reading));
-            }
-            Key::Char(c) if self.labels.contains(&c) => {
-                let offset = self.labels.iter().position(|&l| l == c).unwrap_or(0);
-                // 候補の無い位置のキーなら、選択中の候補を確定する
-                if page_start + offset < len {
-                    *selected = page_start + offset;
+            _ => None,
+        };
+        if let Some(index) = moved {
+            sel.selected = index;
+            sel.chosen = true;
+            return true;
+        }
+        match key {
+            // 打つ字が残っている候補は確定しない（打たずに入力できないようにする）
+            Key::Enter => {
+                if let Some(index) = sel.current()
+                    && sel.is_completed(&sel.candidates[index])
+                {
+                    self.commit_candidate(index);
                 }
-                self.commit_preedit();
+            }
+            // 打った字を 1 字戻す。何も打っていなければ読みの入力に戻る
+            Key::Backspace if sel.typed.pop().is_some() => {}
+            Key::Escape | Key::Backspace => {
+                self.mazegaki = Mazegaki::Reading(std::mem::take(&mut sel.reading));
             }
             _ => {
                 self.commit_preedit();
@@ -447,6 +616,10 @@ mod tests {
 記しゃ /記者/
 あきらめ― /諦め/
 こう /高/校/項/甲/光/公/工/交/功/効/口/向/幸/
+こうこう /高校/高/硬膏/
+ゆうすけ /祐介/佑介/雄介/
+あ /婀/痾/
+かんたん /簡単/簡單/
 ";
 
     fn session() -> Session {
@@ -457,12 +630,9 @@ mod tests {
 
     /// 文字列を入力するキー列を返す（テーブルに無い文字があれば panic）
     fn strokes(table: &TryCodeTable, text: &str) -> String {
-        use crate::table::StrokeSequence;
-        let keys = table.key_layout_40();
         text.chars()
             .map(|ch| match table.reverse_lookup(&ch.to_string()).first() {
-                Some(StrokeSequence::TwoStroke(i, j)) => format!("{}{}", keys[*i], keys[*j]),
-                Some(StrokeSequence::ThreeStroke(i, j)) => format!(" {}{}", keys[*i], keys[*j]),
+                Some(stroke) => stroke.to_keys(table.key_layout_40(), ' '),
                 None => panic!("no stroke for {ch}"),
             })
             .collect()
@@ -489,9 +659,19 @@ mod tests {
         assert_eq!(type_keys(s, " "), (vec![true], String::new()));
     }
 
-    fn preedit(s: &Session) -> (String, bool) {
+    fn preedit(s: &Session) -> String {
         let p = s.preedit();
-        (format!("{}{}", p.mark, p.text), p.converting)
+        format!("{}{}", p.mark, p.text)
+    }
+
+    /// 候補一覧の行
+    fn lines(s: &Session) -> Vec<String> {
+        s.candidates().unwrap().lines.into_iter().map(str::to_string).collect()
+    }
+
+    /// 候補一覧の候補の文字列（行の先頭）
+    fn texts(s: &Session) -> Vec<String> {
+        lines(s).iter().map(|line| line.split(' ').next().unwrap().to_string()).collect()
     }
 
     // --- 直接入力 ---
@@ -574,80 +754,213 @@ mod tests {
     fn reading_is_held_as_preedit() {
         let mut s = session();
         assert_eq!(type_keys(&mut s, "fj"), (vec![true, true], String::new()));
-        assert_eq!(preedit(&s), ("△".to_string(), false));
+        assert_eq!(preedit(&s), "△");
         assert_eq!(type_text(&mut s, "きしゃ"), "");
-        assert_eq!(preedit(&s), ("△きしゃ".to_string(), false));
+        assert_eq!(preedit(&s), "△きしゃ");
         assert!(s.candidates().is_none());
     }
 
     #[test]
-    fn space_converts_and_enter_commits() {
+    fn space_shows_candidates_with_strokes() {
         let mut s = session();
         convert(&mut s, "きしゃ");
-        assert_eq!(preedit(&s), ("△記者".to_string(), true));
-        let (candidates, selected) = s.candidates().unwrap();
-        assert_eq!(candidates, ["記者", "汽車", "貴社"]);
-        assert_eq!(selected, 0);
-
-        assert!(s.handle_key(Key::Enter));
-        assert_eq!(s.take_commit(), "記者");
-        assert_eq!(preedit(&s), (String::new(), false));
-        assert!(s.candidates().is_none());
+        assert_eq!(preedit(&s), "△きしゃ", "まだ何も打っていなければ読みのまま");
+        assert_eq!(lines(&s), ["記者 yi ir", "汽車 6t hl", "貴社 /0 kx"]);
+        assert_eq!(s.candidates().unwrap().selected, 0);
     }
 
     #[test]
-    fn reading_may_contain_kanji() {
+    fn typing_keeps_candidates_and_commits_when_done() {
         let mut s = session();
+        convert(&mut s, "きしゃ");
+        let before = lines(&s);
+        assert_eq!(type_text(&mut s, "記"), "");
+        assert_eq!(preedit(&s), "△記");
+        assert_eq!(lines(&s), before, "打っている途中も候補一覧は変えない");
+        assert_eq!(type_text(&mut s, "者"), "記者", "打ち終えたら確定する");
+        assert_eq!(preedit(&s), "");
+        assert!(s.candidates().is_none());
+        assert_eq!(s.help(), None, "自分で打ったのでヘルプは出さない");
+    }
+
+    #[test]
+    fn selection_is_highlighted_only_after_arrows() {
+        let mut s = session();
+        convert(&mut s, "きしゃ");
+        assert!(!s.candidates().unwrap().highlight, "選ぶまでは強調表示しない");
+        assert!(s.handle_key(Key::Down));
+        let candidates = s.candidates().unwrap();
+        assert_eq!((candidates.selected, candidates.highlight), (0, true), "最初の ↓ は強調表示するだけ");
+        assert!(s.handle_key(Key::Down));
+        type_text(&mut s, "貴");
+        assert_eq!(s.candidates().unwrap().selected, 1, "打っても選択は動かさない");
+        assert_eq!(preedit(&s), "△貴", "未確定文字列は打った字と合う候補");
+    }
+
+    #[test]
+    fn strokes_of_committed_candidate_are_shown_by_44() {
+        let mut s = session();
+        convert(&mut s, "きしゃ");
+        type_text(&mut s, "記者");
+        type_keys(&mut s, "44");
+        assert_eq!(s.help(), Some("記:y → i  者:i → r"));
+    }
+
+    #[test]
+    fn stroke_matching_no_candidate_is_ignored() {
+        let mut s = session();
+        convert(&mut s, "きしゃ");
+        assert_eq!(type_text(&mut s, "ヲ"), "");
+        assert_eq!(preedit(&s), "△きしゃ");
+        // 文字にならない打鍵（Space + Space）も捨てる
+        assert_eq!(type_keys(&mut s, "  "), (vec![true, true], String::new()));
+        assert_eq!(type_text(&mut s, "汽車"), "汽車");
+    }
+
+    #[test]
+    fn space_is_consumed_even_if_it_is_not_prefix_key() {
+        let table = TryCodeTable::load(TABLE_PATH).unwrap();
+        let dict = MazegakiDictionary::parse(DICT);
+        let mut s = Session::new(Arc::new(table), Some(Arc::new(dict)), '-');
+        convert(&mut s, "きしゃ");
+        assert_eq!(type_keys(&mut s, " "), (vec![true], String::new()), "アプリに渡さない");
+        assert!(s.candidates().is_some());
+    }
+
+    #[test]
+    fn part_shared_with_reading_is_not_typed() {
+        let mut s = session();
+        // 読みで打った「記」は打たない
         convert(&mut s, "記しゃ");
-        assert_eq!(s.candidates().unwrap().0, ["記者"]);
-    }
+        assert_eq!(lines(&s), ["記者 ir"]);
+        assert_eq!(type_text(&mut s, "者"), "記者");
+        type_keys(&mut s, "44");
+        assert_eq!(s.help(), Some("者:i → r"));
 
-    #[test]
-    fn inflected_word_is_converted_as_typed() {
-        let mut s = session();
+        // 活用語尾は打たない。3 ストロークの字はプレフィックスの Space を ␣ で表す
         convert(&mut s, "あきらめない");
-        assert_eq!(s.candidates().unwrap().0, ["諦めない"]);
+        assert_eq!(lines(&s), ["諦めない ␣bx"]);
+        assert_eq!(type_text(&mut s, "諦"), "諦めない");
     }
 
     #[test]
-    fn only_the_whole_reading_is_converted() {
+    fn completed_candidate_waits_while_others_match() {
         let mut s = session();
-        // 末尾の「きしゃ」だけには一致させない（前置型は読みの範囲が決まっている）
-        convert(&mut s, "のきしゃ");
-        assert!(s.candidates().is_none());
-        assert_eq!(preedit(&s), ("△のきしゃ".to_string(), false), "候補が無ければ読みの入力を続ける");
-        assert!(s.handle_key(Key::Char(' ')));
-        assert_eq!(preedit(&s), ("△のきしゃ".to_string(), false), "Space は読みに加えない");
+        convert(&mut s, "こうこう");
+        // 「高」は打ち終えたが、「高校」も合うので確定しない
+        assert_eq!(type_text(&mut s, "高"), "");
+        assert_eq!(preedit(&s), "△高");
+        assert_eq!(type_text(&mut s, "校"), "高校", "続けて打てば長い候補");
+        convert(&mut s, "こうこう");
+        type_text(&mut s, "高");
+        assert!(s.handle_key(Key::Enter));
+        assert_eq!(s.take_commit(), "高", "Enter で打ち終えた候補");
     }
 
     #[test]
-    fn space_in_reading_converts_even_if_it_is_prefix_key() {
-        let mut s = session(); // プレフィックスキーは Space
-        type_keys(&mut s, "fj");
-        type_text(&mut s, "きしゃ");
-        // 3 ストローク入力のプレフィックスにはならず、Space 1 回で変換する
-        assert_eq!(type_keys(&mut s, " "), (vec![true], String::new()));
-        assert_eq!(s.candidates().unwrap().0, ["記者", "汽車", "貴社"]);
-        assert_eq!(preedit(&s), ("△記者".to_string(), true));
-    }
-
-    #[test]
-    fn key_then_space_in_reading_adds_key() {
+    fn candidate_ending_with_char_without_strokes_waits() {
         let mut s = session();
-        type_keys(&mut s, "fj");
-        type_text(&mut s, "きしゃ");
-        // 打鍵の途中の Space は変換ではなく「キー + Space」（そのキーの文字）
-        assert_eq!(type_keys(&mut s, "a "), (vec![true, true], String::new()));
-        assert_eq!(preedit(&s), ("△きしゃa".to_string(), false));
-        assert!(s.candidates().is_none());
+        convert(&mut s, "かんたん");
+        // 「單」には打ち方が無いので「簡」で「簡單」を打ち終えるが、「簡単」も合うので確定しない
+        assert_eq!(type_text(&mut s, "簡"), "");
+        assert_eq!(preedit(&s), "△簡單", "Enter で確定する候補を出す");
+        assert_eq!(type_text(&mut s, "単"), "簡単");
     }
 
     #[test]
-    fn space_and_arrows_move_selection() {
+    fn char_without_strokes_is_skipped() {
+        let mut s = session();
+        convert(&mut s, "ゆうすけ");
+        assert!(lines(&s)[0].starts_with("祐介 ? "), "{:?}", lines(&s));
+        // 「祐」には打ち方が無いので「介」だけ打てばよい。「雄介」は「雄」から打つので合わない
+        assert_eq!(type_text(&mut s, "介"), "", "祐介と佑介のどちらか決まらないので確定しない");
+        assert_eq!(preedit(&s), "△祐介");
+        let mut not_chosen = s.clone();
+        assert!(not_chosen.handle_key(Key::Enter));
+        assert_eq!(not_chosen.take_commit(), "祐介", "選んでいなければ未確定文字列の候補を確定する");
+
+        let selected = |s: &Session| s.candidates().unwrap().selected;
+        assert!(s.handle_key(Key::Down));
+        assert_eq!(selected(&s), 0, "最初の ↓ は未確定文字列に出ている候補を強調表示する");
+        assert!(s.handle_key(Key::Down));
+        assert_eq!(preedit(&s), "△佑介", "選んだ候補を出す");
+        assert!(s.handle_key(Key::Down));
+        assert_eq!(selected(&s), 0, "打った字と合わない「雄介」は飛ばす");
+        assert!(s.handle_key(Key::Up));
+        assert!(s.handle_key(Key::Enter));
+        assert_eq!(s.take_commit(), "佑介");
+    }
+
+    #[test]
+    fn first_arrow_highlights_candidate_in_preedit() {
+        let mut s = session();
+        convert(&mut s, "かんたん");
+        type_text(&mut s, "簡");
+        assert_eq!(preedit(&s), "△簡單");
+        assert!(s.handle_key(Key::Down));
+        assert_eq!(s.candidates().unwrap().selected, 1, "「簡單」を強調表示する");
+        assert_eq!(preedit(&s), "△簡單");
+        assert!(s.handle_key(Key::Enter));
+        assert_eq!(s.take_commit(), "簡單");
+    }
+
+    #[test]
+    fn enter_before_typing_or_choosing_does_nothing() {
+        let mut s = session();
+        // 打つ字の無い候補（婀）があっても、未確定文字列に出ていない候補は確定しない
+        convert(&mut s, "あ");
+        assert_eq!(preedit(&s), "△あ");
+        assert!(s.handle_key(Key::Enter));
+        assert_eq!(s.take_commit(), "");
+        assert!(s.handle_key(Key::Down));
+        assert_eq!(preedit(&s), "△婀", "選べば未確定文字列に出る");
+        assert!(s.handle_key(Key::Enter));
+        assert_eq!(s.take_commit(), "婀");
+    }
+
+    #[test]
+    fn choice_is_dropped_when_it_no_longer_matches() {
         let mut s = session();
         convert(&mut s, "きしゃ");
-        let selected = |s: &Session| s.candidates().unwrap().1;
-        assert!(s.handle_key(Key::Char(' ')));
+        assert!(s.handle_key(Key::Down));
+        assert!(s.handle_key(Key::Down)); // 汽車
+        type_text(&mut s, "記");
+        let candidates = s.candidates().unwrap();
+        assert_eq!((candidates.selected, candidates.highlight), (1, false), "強調表示をやめる（ページは動かさない）");
+        assert_eq!(preedit(&s), "△記");
+    }
+
+    #[test]
+    fn candidate_without_strokes_is_selected_with_arrows() {
+        let mut s = session();
+        convert(&mut s, "あ");
+        assert_eq!(lines(&s), ["婀 ?", "痾 ?"]);
+        assert!(s.handle_key(Key::Down));
+        assert!(s.handle_key(Key::Down));
+        assert!(s.handle_key(Key::Enter));
+        assert_eq!(s.take_commit(), "痾");
+    }
+
+    #[test]
+    fn enter_does_not_commit_candidate_with_chars_to_type() {
+        let mut s = session();
+        convert(&mut s, "きしゃ");
+        assert!(s.handle_key(Key::Enter));
+        assert_eq!(s.take_commit(), "");
+        type_text(&mut s, "記");
+        assert!(s.handle_key(Key::Enter));
+        assert_eq!(s.take_commit(), "", "打ち途中でも確定しない");
+        assert!(s.candidates().is_some());
+    }
+
+    #[test]
+    fn arrows_move_selection() {
+        let mut s = session();
+        convert(&mut s, "きしゃ");
+        let selected = |s: &Session| s.candidates().unwrap().selected;
+        assert!(s.handle_key(Key::Up), "最初の ↑ は強調表示するだけ");
+        assert_eq!(selected(&s), 0);
+        assert!(s.handle_key(Key::Down));
         assert_eq!(selected(&s), 1);
         assert!(s.handle_key(Key::Down));
         assert_eq!(selected(&s), 2);
@@ -655,16 +968,13 @@ mod tests {
         assert_eq!(selected(&s), 0, "最後の次は最初");
         assert!(s.handle_key(Key::Up));
         assert_eq!(selected(&s), 2);
-        assert!(s.handle_key(Key::ShiftSpace));
-        assert_eq!(selected(&s), 1);
-        assert_eq!(preedit(&s), ("△汽車".to_string(), true));
     }
 
     #[test]
     fn page_keys_move_between_pages() {
         let mut s = session();
         convert(&mut s, "こう"); // 13 候補 = 2 ページ
-        let selected = |s: &Session| s.candidates().unwrap().1;
+        let selected = |s: &Session| s.candidates().unwrap().selected;
         assert!(s.handle_key(Key::PageDown));
         assert_eq!(selected(&s), 10);
         assert!(s.handle_key(Key::PageDown));
@@ -676,44 +986,61 @@ mod tests {
     }
 
     #[test]
-    fn label_key_selects_within_current_page() {
+    fn backspace_undoes_typed_char_then_returns_to_reading() {
         let mut s = session();
         convert(&mut s, "きしゃ");
-        assert!(s.handle_key(Key::Char('s'))); // a s d ... の 2 番目
-        assert_eq!(s.take_commit(), "汽車");
-
-        convert(&mut s, "こう");
-        assert!(s.handle_key(Key::PageDown));
-        assert!(s.handle_key(Key::Char('d'))); // 2 ページ目の 3 番目 = 13 番目
-        assert_eq!(s.take_commit(), "幸");
-    }
-
-    #[test]
-    fn other_stroke_commits_candidate_and_starts_next_input() {
-        let mut s = session();
-        convert(&mut s, "きしゃ");
-        // 1 はラベルではないので、候補を確定してから 1q の第 1 打鍵になる
-        assert_eq!(type_keys(&mut s, "1q"), (vec![true, true], "記者ヲ".to_string()));
-    }
-
-    #[test]
-    fn other_key_commits_candidate_and_passes_through() {
-        let mut s = session();
-        convert(&mut s, "きしゃ");
-        assert!(!s.handle_key(Key::Other));
-        assert_eq!(s.take_commit(), "記者");
+        type_text(&mut s, "記");
+        assert!(s.handle_key(Key::Char('i')));
+        assert!(s.handle_key(Key::Backspace), "打鍵の途中なら、その打鍵だけ取り消す");
+        assert_eq!(preedit(&s), "△記");
+        assert!(s.handle_key(Key::Backspace));
+        assert_eq!(preedit(&s), "△きしゃ", "打った字を戻す");
+        assert!(s.candidates().is_some());
+        assert!(s.handle_key(Key::Backspace));
+        assert!(s.candidates().is_none());
+        assert_eq!(preedit(&s), "△きしゃ");
     }
 
     #[test]
     fn escape_returns_to_reading_then_discards() {
         let mut s = session();
         convert(&mut s, "きしゃ");
+        type_text(&mut s, "記");
         assert!(s.handle_key(Key::Escape));
-        assert_eq!(preedit(&s), ("△きしゃ".to_string(), false));
+        assert_eq!(preedit(&s), "△きしゃ");
+        assert!(s.candidates().is_none());
         assert!(s.handle_key(Key::Escape));
-        assert_eq!(preedit(&s), (String::new(), false));
+        assert_eq!(preedit(&s), "");
         assert_eq!(s.take_commit(), "");
         assert!(!s.handle_key(Key::Escape), "変換中でなければアプリに渡す");
+    }
+
+    #[test]
+    fn other_key_while_selecting_commits_reading_and_passes_through() {
+        let mut s = session();
+        convert(&mut s, "きしゃ");
+        type_text(&mut s, "記");
+        assert!(!s.handle_key(Key::Other));
+        assert_eq!(s.take_commit(), "きしゃ", "打たずに候補を入力させないため、読みを確定する");
+        assert_eq!(preedit(&s), "");
+    }
+
+    #[test]
+    fn commit_preedit_while_selecting_commits_reading() {
+        let mut s = session();
+        convert(&mut s, "きしゃ");
+        s.commit_preedit();
+        assert_eq!(s.take_commit(), "きしゃ");
+        assert!(!s.is_composing());
+    }
+
+    #[test]
+    fn cancel_stroke_while_selecting_discards_everything() {
+        let mut s = session();
+        convert(&mut s, "きしゃ");
+        type_keys(&mut s, "66"); // try.tbl の 66 = @! (中止)
+        assert_eq!(preedit(&s), "");
+        assert_eq!(s.take_commit(), "");
     }
 
     #[test]
@@ -722,11 +1049,11 @@ mod tests {
         type_keys(&mut s, "fj");
         type_text(&mut s, "きし");
         assert!(s.handle_key(Key::Backspace));
-        assert_eq!(preedit(&s), ("△き".to_string(), false));
+        assert_eq!(preedit(&s), "△き");
         assert!(s.handle_key(Key::Backspace));
-        assert_eq!(preedit(&s), ("△".to_string(), false));
+        assert_eq!(preedit(&s), "△");
         assert!(s.handle_key(Key::Backspace), "読みが空なら読みの入力をやめる");
-        assert_eq!(preedit(&s), (String::new(), false));
+        assert_eq!(preedit(&s), "");
         assert!(!s.handle_key(Key::Backspace));
     }
 
@@ -737,7 +1064,7 @@ mod tests {
         type_text(&mut s, "きしゃ");
         assert!(s.handle_key(Key::Enter));
         assert_eq!(s.take_commit(), "きしゃ");
-        assert_eq!(preedit(&s), (String::new(), false));
+        assert_eq!(preedit(&s), "");
     }
 
     #[test]
@@ -755,7 +1082,7 @@ mod tests {
         type_keys(&mut s, "fj");
         type_text(&mut s, "きしゃ");
         assert_eq!(type_keys(&mut s, "-"), (vec![false], "きしゃ".to_string()));
-        assert_eq!(preedit(&s), (String::new(), false));
+        assert_eq!(preedit(&s), "");
     }
 
     #[test]
@@ -764,17 +1091,7 @@ mod tests {
         type_keys(&mut s, "fj");
         type_text(&mut s, "きしゃ");
         type_keys(&mut s, "66"); // try.tbl の 66 = @! (中止)
-        assert_eq!(preedit(&s), (String::new(), false));
-        assert_eq!(s.take_commit(), "");
-    }
-
-    #[test]
-    fn select_candidate_commits_by_index() {
-        let mut s = session();
-        convert(&mut s, "きしゃ");
-        s.select_candidate(2);
-        assert_eq!(s.take_commit(), "貴社");
-        s.select_candidate(0); // 選択中でなければ何もしない
+        assert_eq!(preedit(&s), "");
         assert_eq!(s.take_commit(), "");
     }
 
@@ -783,8 +1100,55 @@ mod tests {
         let mut s = session();
         convert(&mut s, "きしゃ");
         s.reset();
-        assert_eq!(preedit(&s), (String::new(), false));
+        assert_eq!(preedit(&s), "");
         assert_eq!(s.take_commit(), "");
+    }
+
+    #[test]
+    fn reading_may_contain_kanji() {
+        let mut s = session();
+        convert(&mut s, "記しゃ");
+        assert_eq!(texts(&s), ["記者"]);
+    }
+
+    #[test]
+    fn inflected_word_is_converted_as_typed() {
+        let mut s = session();
+        convert(&mut s, "あきらめない");
+        assert_eq!(texts(&s), ["諦めない"]);
+    }
+
+    #[test]
+    fn only_the_whole_reading_is_converted() {
+        let mut s = session();
+        // 末尾の「きしゃ」だけには一致させない（前置型は読みの範囲が決まっている）
+        convert(&mut s, "のきしゃ");
+        assert!(s.candidates().is_none());
+        assert_eq!(preedit(&s), "△のきしゃ", "候補が無ければ読みの入力を続ける");
+        assert!(s.handle_key(Key::Char(' ')));
+        assert_eq!(preedit(&s), "△のきしゃ", "Space は読みに加えない");
+    }
+
+    #[test]
+    fn space_in_reading_converts_even_if_it_is_prefix_key() {
+        let mut s = session(); // プレフィックスキーは Space
+        type_keys(&mut s, "fj");
+        type_text(&mut s, "きしゃ");
+        // 3 ストローク入力のプレフィックスにはならず、Space 1 回で変換する
+        assert_eq!(type_keys(&mut s, " "), (vec![true], String::new()));
+        assert_eq!(texts(&s), ["記者", "汽車", "貴社"]);
+        assert_eq!(preedit(&s), "△きしゃ");
+    }
+
+    #[test]
+    fn key_then_space_in_reading_adds_key() {
+        let mut s = session();
+        type_keys(&mut s, "fj");
+        type_text(&mut s, "きしゃ");
+        // 打鍵の途中の Space は変換ではなく「キー + Space」（そのキーの文字）
+        assert_eq!(type_keys(&mut s, "a "), (vec![true, true], String::new()));
+        assert_eq!(preedit(&s), "△きしゃa");
+        assert!(s.candidates().is_none());
     }
 
     #[test]
@@ -792,7 +1156,7 @@ mod tests {
         let table = TryCodeTable::load(TABLE_PATH).unwrap();
         let mut s = Session::new(Arc::new(table), None, ' ');
         assert_eq!(type_keys(&mut s, "fj"), (vec![true, true], String::new()));
-        assert_eq!(preedit(&s), (String::new(), false));
+        assert_eq!(preedit(&s), "");
     }
 
     // --- ストロークヘルプ ---
@@ -826,7 +1190,7 @@ mod tests {
         type_keys(&mut s, "fj1q55");
         assert!(!s.wants_char_help());
         assert_eq!(s.help(), Some("ヲ:1 → q"));
-        assert_eq!(preedit(&s), ("△ヲ".to_string(), false));
+        assert_eq!(preedit(&s), "△ヲ");
     }
 
     #[test]
@@ -856,21 +1220,6 @@ mod tests {
         assert_eq!(s.help(), None);
         type_keys(&mut s, "44");
         assert_eq!(s.help(), Some("ヲ:1 → q"));
-    }
-
-    #[test]
-    fn committing_candidate_shows_its_strokes() {
-        let mut s = session();
-        convert(&mut s, "きしゃ");
-        assert!(s.handle_key(Key::Enter));
-        assert_eq!(s.help(), Some("記:y → i  者:i → r"));
-
-        // 読みをそのまま確定したときは表示しない
-        type_keys(&mut s, "fj");
-        type_text(&mut s, "きしゃ");
-        assert_eq!(s.help(), None);
-        assert!(s.handle_key(Key::Enter));
-        assert_eq!(s.help(), None);
     }
 
     #[test]
@@ -909,14 +1258,23 @@ mod tests {
             Key::Char('a'),
             Key::Char(' '),
             Key::Backspace,
-            // Space で変換して候補の選択中へ。Escape で読みの入力に戻る
+            // Space で変換して候補の選択中へ。文字にならない打鍵（Space + Space）、
+            // どの候補にも合わない打鍵（1q = ヲ）、候補の字（yi = 記）、打ち途中の Enter、
+            // 打った字を戻す BS、矢印、読みの入力に戻る Escape
             Key::Char(' '),
             Key::Char(' '),
+            Key::Char(' '),
+            Key::Char('1'),
+            Key::Char('q'),
+            Key::Char('y'),
+            Key::Char('i'),
+            Key::Enter,
+            Key::Backspace,
             Key::Down,
             Key::Escape,
             // 配列にないキーは読みを確定してアプリに渡す
             Key::Char('-'),
-            // 候補の選択中の Other は候補を確定してアプリに渡す
+            // 候補の選択中の打鍵の途中の Other は、読みを確定してアプリに渡す
             Key::Char('f'),
             Key::Char('j'),
             Key::Char('h'),
@@ -926,6 +1284,7 @@ mod tests {
             Key::Char('t'),
             Key::Char('t'),
             Key::Char(' '),
+            Key::Char('y'),
             Key::Other,
             Key::Escape,
         ];
@@ -934,9 +1293,9 @@ mod tests {
         let mut visited = Vec::new();
         for key in steps {
             visited.push(state(&s));
-            let before = (preedit(&s), s.candidates().map(|(c, i)| (c.to_vec(), i)));
+            let before = (preedit(&s), s.candidates());
             let expected = s.would_consume(key);
-            let after = (preedit(&s), s.candidates().map(|(c, i)| (c.to_vec(), i)));
+            let after = (preedit(&s), s.candidates());
             assert_eq!(before, after, "would_consume({key:?}) must not change state");
             assert_eq!(s.take_commit(), "", "would_consume({key:?}) must not commit");
             assert_eq!(s.handle_key(key), expected, "key: {key:?}");
@@ -949,6 +1308,7 @@ mod tests {
             (true, false, false),
             (true, false, true),
             (true, true, false),
+            (true, true, true),
         ] {
             assert!(visited.contains(&expected), "state {expected:?} is not covered");
         }
@@ -963,7 +1323,7 @@ mod tests {
         type_text(&mut s, "きしゃ");
         type_keys(&mut s, " ");
         assert!(s.is_composing());
-        s.handle_key(Key::Enter);
+        type_text(&mut s, "記者");
         assert!(!s.is_composing());
     }
 

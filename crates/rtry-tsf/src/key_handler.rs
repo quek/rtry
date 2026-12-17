@@ -69,7 +69,6 @@ fn to_key(wparam: WPARAM, prefix_key: char) -> Key {
     }
     let shift = is_key_down(VK_SHIFT);
     match wparam.0 as u32 {
-        0x20 if shift => Key::ShiftSpace,
         0x08 => Key::Backspace,
         0x0D => Key::Enter,
         0x1B => Key::Escape,
@@ -92,8 +91,8 @@ struct Update {
     commit: String,
     /// 未確定文字列（マークを含む）
     preedit: String,
-    /// 候補一覧と選択位置
-    candidates: Option<(Vec<String>, usize)>,
+    /// 候補一覧（候補と打ち方を並べた行）、選択位置、選択を強調表示するか
+    candidates: Option<(Vec<String>, usize, bool)>,
     help: Option<String>,
     help_is_new: bool,
     wants_char_help: bool,
@@ -104,7 +103,9 @@ impl Update {
         let preedit = session.preedit();
         Update {
             preedit: format!("{}{}", preedit.mark, preedit.text),
-            candidates: session.candidates().map(|(list, selected)| (list.to_vec(), selected)),
+            candidates: session
+                .candidates()
+                .map(|c| (c.lines.into_iter().map(str::to_string).collect(), c.selected, c.highlight)),
             help: session.help().map(str::to_string),
             help_is_new: session.help_is_new(),
             wants_char_help: session.wants_char_help(),
@@ -278,10 +279,12 @@ impl TryCodeTextService_Impl {
     fn apply_windows(&self, update: &Update) {
         let was_shown = self.candidates_shown.replace(update.candidates.is_some());
         match (&update.candidates, was_shown) {
-            (Some((candidates, selected)), false) => {
-                crate::candidate_window::show_candidates(candidates, *selected);
+            (Some((candidates, selected, highlight)), false) => {
+                crate::candidate_window::show_candidates(candidates, *selected, *highlight);
             }
-            (Some((_, selected)), true) => crate::candidate_window::update_selected(*selected),
+            (Some((_, selected, highlight)), true) => {
+                crate::candidate_window::update_selected(*selected, *highlight);
+            }
             (None, true) => crate::candidate_window::dismiss(),
             (None, false) => {}
         }

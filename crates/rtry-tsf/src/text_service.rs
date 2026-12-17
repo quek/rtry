@@ -100,7 +100,6 @@ impl TryCodeTextService {
                         let key_layout = config.effective_key_layout();
                         crate::debug_log!("key_layout: {:?}", key_layout);
                         table.set_key_layout(key_layout);
-                        crate::candidate_window::set_labels(&key_layout);
                         *self.session.lock().unwrap() = Some(Session::new(
                             Arc::new(table),
                             Self::load_mazegaki_dict(),
