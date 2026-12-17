@@ -2,6 +2,7 @@
 name = "rtry-config"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 rtry-core = { path = "../rtry-core" }
