@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use crate::engine::{Engine, EngineOutput};
+use crate::engine::{Engine, EngineOutput, EngineState};
 use crate::mazegaki::MazegakiDictionary;
 use crate::table::{SpecialFunction, TryCodeTable};
 
@@ -157,9 +157,17 @@ impl Session {
         !matches!(self.mazegaki, Mazegaki::Off)
     }
 
-    /// 打鍵の途中（第 1 打鍵などを受け付けて、次の打鍵を待っている）か
-    pub fn has_pending_stroke(&self) -> bool {
-        self.engine.has_pending_stroke()
+    /// 打鍵の途中（次の打鍵を待っている）なら、これまでに打ったキー（途中でなければ空）
+    pub fn pending_strokes(&self) -> String {
+        let table = self.engine.table();
+        let keys = table.key_layout_40();
+        let prefix = self.engine.ext_prefix_key();
+        match *self.engine.state() {
+            EngineState::Idle => String::new(),
+            EngineState::FirstStroke(i) => keys[i].to_string(),
+            EngineState::PrefixStroke => prefix.to_string(),
+            EngineState::ExtFirstStroke(i) => format!("{prefix}{}", keys[i]),
+        }
     }
 
     /// 3 ストローク入力のプレフィックスキー
